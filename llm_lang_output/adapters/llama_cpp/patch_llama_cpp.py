@@ -57,13 +57,6 @@ def patch_llama_cpp_checkout(llama_dir: Path | str) -> list[str]:
             "    sampling.cpp\n    sampling.h\n    llama_sampler_lang_policy.cpp\n    llama_sampler_lang_policy.h\n",
             1,
         )
-        cmake_txt += (
-            "\n# llm-lang-output C++20 sampler\n"
-            "set_source_files_properties(llama_sampler_lang_policy.cpp PROPERTIES\n"
-            "    CXX_STANDARD 20\n"
-            "    CXX_STANDARD_REQUIRED ON\n"
-            ")\n"
-        )
         cmake_p.write_text(cmake_txt, encoding="utf-8", newline="\n")
         modified.append("common/CMakeLists.txt")
 

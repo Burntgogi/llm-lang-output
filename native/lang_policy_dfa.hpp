@@ -3,7 +3,9 @@
 // Byte-exact compatible with qwen4-35B-lang-output v0.3.0 Q4LP v4 wire format.
 #include <algorithm>
 #include <array>
+#if __cplusplus >= 202002L
 #include <bit>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -12,11 +14,31 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
 namespace lang_policy {
+
+// C++17/C++20 portable trailing-zero count for non-zero uint64_t (compiles cleanly in llama.cpp C++17 & Strata C++20)
+inline uint32_t ctz64(uint64_t x) noexcept {
+#if __cplusplus >= 202002L
+    return static_cast<uint32_t>(std::countr_zero(x));
+#elif defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_ctzll(x));
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<uint32_t>(idx);
+#else
+    uint32_t n = 0;
+    while ((x & 1ULL) == 0ULL) { x >>= 1; ++n; }
+    return n;
+#endif
+}
 
 constexpr uint16_t INVALID_STATE = 0xFFFFu, DIST_INF = 0xFFFFu;
 constexpr uint8_t CP_FORBIDDEN = 0, CP_NEUTRAL = 1, CP_BASE_GENERAL = 2, CP_BASE_KANA = 3,
@@ -281,7 +303,7 @@ struct CompiledPolicy {
                 uint64_t m = bits[w];
                 uint32_t base = w << 6;
                 while (m) {
-                    if (!fn(base + static_cast<uint32_t>(std::countr_zero(m)))) return false;
+                    if (!fn(base + ctz64(m))) return false;
                     m &= m - 1ULL;
                 }
             }
@@ -436,7 +458,7 @@ struct CompiledPolicy {
             }
             for (uint32_t w = full_words; w < bit_words; ++w) {
                 uint64_t m = bits[w]; uint32_t base = w << 6;
-                while (m) { if (!scalar_step(base + uint32_t(std::countr_zero(m)))) return STATUS_NON_FINITE; m &= m - 1ULL; }
+                while (m) { if (!scalar_step(base + ctz64(m))) return STATUS_NON_FINITE; m &= m - 1ULL; }
             }
             for (uint32_t i = root_partial_offs[st]; i < root_partial_offs[st + 1]; ++i)
                 if (root_partial_edges[i].dist <= rem && !scalar_step(root_partial_edges[i].token)) return STATUS_NON_FINITE;
@@ -470,7 +492,7 @@ struct CompiledPolicy {
             uint64_t inv = ~bits[w];
             uint32_t base = w << 6;
             while (inv) {
-                uint32_t t = base + static_cast<uint32_t>(std::countr_zero(inv));
+                uint32_t t = base + ctz64(inv);
                 inv &= inv - 1ULL;
                 if (t >= vocab_size) break;
                 if ((tok_types[t] == 1 || tok_types[t] == 6) && !is_allowed(st, t, rem)) {
@@ -488,7 +510,7 @@ struct CompiledPolicy {
             uint64_t tm = bits[w] & target_script_bits[w];
             uint32_t base = w << 6;
             while (tm) {
-                uint32_t t = base + static_cast<uint32_t>(std::countr_zero(tm));
+                uint32_t t = base + ctz64(tm);
                 tm &= tm - 1ULL;
                 if (t >= vocab_size) break;
                 float v = logits[t];

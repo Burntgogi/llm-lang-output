@@ -213,7 +213,7 @@ public:
                     uint64_t tm = root_bits[w] & pol_->target_script_bits[w];
                     uint32_t base = w << 6;
                     while (tm) {
-                        uint32_t t = base + static_cast<uint32_t>(std::countr_zero(tm));
+                        uint32_t t = base + ctz64(tm);
                         tm &= tm - 1ULL;
                         if (t >= n) break;
                         if (std::isfinite(logits[t])) logits[t] += cfg_.mthr_delta;

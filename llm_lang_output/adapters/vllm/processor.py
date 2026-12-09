@@ -26,10 +26,12 @@ except ImportError as _e:  # pragma: no cover
 
 try:
     from vllm.v1.sample.logits_processor import BatchUpdate, LogitsProcessor as _VllmBase
-except Exception:  # pragma: no cover — allows offline unit testing without vLLM installed
-    BatchUpdate = Any  # type: ignore[assignment,misc]
-    class _VllmBase:  # type: ignore[no-redef]
-        def __init__(self, vllm_config: Any, device: Any, is_pin_memory: bool) -> None:
+except Exception:  # pragma: no cover — allows offline unit testing or newer vLLM layouts
+    try:
+        from vllm.sample.logits_processor import BatchUpdate, LogitsProcessor as _VllmBase  # type: ignore[import-not-found,no-redef]
+    except Exception:
+        BatchUpdate = Any  # type: ignore[assignment,misc]
+        class _VllmBase:  # type: ignore[no-redef]
             pass
 
 from ...engine import CHAN_TOOL, CHAN_VIS, INVALID_STATE, PolicyEngine
@@ -111,7 +113,9 @@ class LangPolicyLogitsProcessor(_VllmBase):
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("PyTorch is required for LangPolicyLogitsProcessor")
-        super().__init__(vllm_config, device, is_pin_memory)
+        # Do NOT call super().__init__: vLLM V1's abstract LogitsProcessor.__init__ raises NotImplementedError!
+        self.vllm_config = vllm_config
+        self.is_pin_memory = is_pin_memory
         self.device = device if device is not None else torch.device("cpu")
         tdir = table_dir or os.environ.get("LLM_LANG_POLICY_DIR") or os.environ.get("LLAMA_LANG_POLICY_DIR") or os.environ.get("STRATA_Q4LP_DIR")
         self.registry: OperatorTableRegistry | None = registry
