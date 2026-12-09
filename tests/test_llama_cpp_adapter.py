@@ -59,6 +59,7 @@ inline void llama_sampler_free(struct llama_sampler * smpl) { smpl->iface->free(
 HARNESS_CPP = r"""
 #include "llama.h"
 #include "llama_sampler_lang_policy.h"
+#include "lang_policy_dfa.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -67,6 +68,21 @@ HARNESS_CPP = r"""
 
 int main(int argc, char** argv) {
     assert(argc == 2);
+    // Exhaustive ctz64 property (historical C++17 portability fix 1cb69cd)
+    for (uint32_t bit = 0; bit < 64u; ++bit) {
+        uint64_t x = 1ULL << bit;
+        assert(lang_policy::ctz64(x) == bit);
+    }
+    uint64_t pattern = 0x8000000100010011ULL;
+    uint32_t prev = 0, cnt = 0;
+    while (pattern) {
+        uint32_t idx = lang_policy::ctz64(pattern);
+        if (cnt > 0) assert(idx > prev);
+        prev = idx; ++cnt;
+        pattern &= pattern - 1ULL;
+    }
+    assert(cnt == 5u);
+
     llama_vocab vocab{12};
     llama_lang_policy_params params;
     params.table_dir = argv[1];
@@ -153,7 +169,8 @@ int main(int argc, char** argv) {
 """
 
 
-def test_cpp_llama_sampler_interface_harness(tmp_path: Path):
+@pytest.mark.parametrize("cxx_std", ["c++17", "c++20"])
+def test_cpp_llama_sampler_interface_harness(tmp_path: Path, cxx_std: str):
     toks = [
         b"<|im_end|>", b"<tool_call>", b"</tool_call>", b"total",
         "누적".encode("utf-8"), b"\xed\x99", b"\xe4\xb8", b"\x89",
@@ -164,7 +181,7 @@ def test_cpp_llama_sampler_interface_harness(tmp_path: Path):
     tables_dir = tmp_path / "tables"
     compile_profile_bundle(qv, tables_dir, ("ko",))
 
-    build_dir = tmp_path / "build"
+    build_dir = tmp_path / f"build_{cxx_std}"
     build_dir.mkdir()
     (build_dir / "llama.h").write_text(MOCK_LLAMA_H, encoding="utf-8")
     harness_cpp = build_dir / "harness.cpp"
@@ -183,7 +200,7 @@ def test_cpp_llama_sampler_interface_harness(tmp_path: Path):
         bat = build_dir / "compile.bat"
         bat.write_text(
             f'@echo off\r\ncall "{vcvars}" >nul\r\n'
-            f'cl /nologo /std:c++20 /O2 /EHsc /I"{build_dir}" /I"{native_dir}" /I"{adapter_dir}" '
+            f'cl /nologo /std:{cxx_std} /O2 /EHsc /I"{build_dir}" /I"{native_dir}" /I"{adapter_dir}" '
             f'/Fe:"{exe}" "{harness_cpp}" "{sampler_cpp}"\r\n',
             encoding="utf-8",
         )
@@ -191,9 +208,9 @@ def test_cpp_llama_sampler_interface_harness(tmp_path: Path):
     else:
         cxx = shutil.which("g++") or shutil.which("clang++")
         if not cxx:
-            pytest.skip("No C++20 compiler found")
+            pytest.skip("No C++ compiler found")
         r = subprocess.run(
-            [cxx, "-std=c++20", "-O2", f"-I{build_dir}", f"-I{native_dir}", f"-I{adapter_dir}",
+            [cxx, f"-std={cxx_std}", "-O2", f"-I{build_dir}", f"-I{native_dir}", f"-I{adapter_dir}",
              str(harness_cpp), str(sampler_cpp), "-o", str(exe)],
             capture_output=True, text=True,
         )

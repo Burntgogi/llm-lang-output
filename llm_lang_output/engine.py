@@ -7,9 +7,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 import numpy as np
-from .ucd import DEFAULT_UCD_DIR, PROFILES, UCD_VERSION, build_cp_class_table, load_ucd, step_reference_root
+from .ucd import (
+    CP_BASE_CYRL, CP_NEUTRAL, DEFAULT_UCD_DIR, PROFILES, UCD_VERSION,
+    build_cp_class_table, load_ucd, step_reference_root,
+)
 
 INVALID_STATE, DIST_INF = 0xFFFF, 0xFFFF
 (STATUS_OK, STATUS_EMPTY_SUPPORT, STATUS_NON_FINITE, STATUS_INVALID_STATE,
@@ -44,6 +48,7 @@ def _get_lib() -> C.CDLL:
             "q4lp_fill_valid_bitset": ([C.c_void_p, C.c_uint16, C.c_uint32, u64p], None),
             "q4lp_fill_complete_only_bitset": ([C.c_void_p, u64p], None),
             "q4lp_fill_target_script_bitset": ([C.c_void_p, u64p], None),
+            "q4lp_fill_normal_byte_bitset": ([C.c_void_p, u64p], None),
             "q4lp_sample_greedy": ([C.c_void_p, f32p, C.c_uint16, C.c_uint32, i32p], C.c_int32),
             "q4lp_sample_greedy_scalar": ([C.c_void_p, f32p, C.c_uint16, C.c_uint32, i32p], C.c_int32),
             "q4lp_sample_greedy_mthr": ([C.c_void_p, f32p, C.c_uint16, C.c_uint32, C.c_float, i32p, i32p], C.c_int32),
@@ -103,13 +108,18 @@ class VocabPack:
         v, types_arr = len(tokens), np.asarray(token_types, dtype=np.uint8).copy()
         if len(types_arr) != v:
             raise ValueError("token_types length mismatch")
-        offs, buf, h = np.empty(v + 1, dtype=np.uint32), bytearray(), hashlib.sha256()
+        lens = np.fromiter((len(raw) for raw in tokens), dtype=np.uint32, count=v)
+        offs = np.empty(v + 1, dtype=np.uint32)
         offs[0] = 0
-        for i, raw in enumerate(tokens):
-            buf.extend(raw)
-            offs[i + 1] = len(buf)
-            h.update(bytes((int(types_arr[i]),)) + len(raw).to_bytes(4, "little") + raw)
-        ctrl = control_schema or {i: tokens[i].decode("utf-8", errors="replace") for i in range(v) if int(types_arr[i]) in (3, 4)}
+        np.cumsum(lens, dtype=np.uint32, out=offs[1:])
+        flat = b"".join(tokens)
+        pack_hdr = struct.Struct("<BI").pack
+        types_list = types_arr.tolist()
+        h = hashlib.sha256()
+        h.update(b"".join(pack_hdr(tt, len(raw)) + raw for tt, raw in zip(types_list, tokens)))
+        ctrl = control_schema if control_schema is not None else {
+            i: tokens[i].decode("utf-8", errors="replace") for i, tt in enumerate(types_list) if tt in (3, 4)
+        }
         ch = hashlib.sha256(
             json.dumps(
                 {"eos": sorted(map(int, eos_ids)), "controls": sorted((int(k), str(val)) for k, val in ctrl.items())},
@@ -118,7 +128,7 @@ class VocabPack:
         ).hexdigest()
         return VocabPack(
             tuple(tokens), types_arr, tuple(sorted(map(int, eos_ids))), ctrl,
-            offs, np.frombuffer(bytes(buf), dtype=np.uint8).copy(), h.hexdigest(), ch,
+            offs, np.frombuffer(flat, dtype=np.uint8).copy(), h.hexdigest(), ch,
         )
 
     @staticmethod
@@ -134,7 +144,9 @@ class VocabPack:
             idx = int(idx_s)
             if 0 <= idx < vocab_size:
                 tokens[idx], types[idx], ctrl[idx] = info["content"].encode(), 3, info["content"]
-        eos = [i for i, t in ctrl.items() if t in ("<|endoftext|>", "<|im_end|>")] or [248044, 248046]
+        eos = [i for i, t in ctrl.items() if t in ("<|endoftext|>", "<|im_end|>")]
+        if not eos:
+            raise ValueError("No confirmed EOS tokens (<|endoftext|>, <|im_end|>) found in tokenizer_config")
         return VocabPack.from_raw(tokens, types, eos, ctrl)
 
 
@@ -223,22 +235,30 @@ class PolicyEngine:
         self._lib.q4lp_fill_valid_bitset(self._h, state, remaining_after, out.ctypes.data_as(C.POINTER(C.c_uint64)))
         return out
 
+    def _unpack_bitset(self, bits: np.ndarray) -> np.ndarray:
+        return np.unpackbits(bits.astype("<u8", copy=False).view(np.uint8), bitorder="little")[: self.vocab_size].astype(bool, copy=False)
+
     def valid_bool_mask(self, state: int, remaining_after: int) -> np.ndarray:
         """Unpack 64-bit valid bitset into a 1-D bool array of shape (vocab_size,)."""
-        bits = self.valid_bitset(state, remaining_after)
-        return np.unpackbits(bits.view(np.uint8), bitorder="little")[: self.vocab_size].astype(bool, copy=False)
+        return self._unpack_bitset(self.valid_bitset(state, remaining_after))
 
     def complete_only_bool_mask(self) -> np.ndarray:
         """Intersection of root_complete_bits across all complete roots (safe stateless fallback)."""
         out = np.empty(self.bit_words, dtype=np.uint64)
         self._lib.q4lp_fill_complete_only_bitset(self._h, out.ctypes.data_as(C.POINTER(C.c_uint64)))
-        return np.unpackbits(out.view(np.uint8), bitorder="little")[: self.vocab_size].astype(bool, copy=False)
+        return self._unpack_bitset(out)
 
     def target_script_bool_mask(self) -> np.ndarray:
         """Unpack target_script_bits (MTHR boost targets) into a 1-D bool array of shape (vocab_size,)."""
         out = np.empty(self.bit_words, dtype=np.uint64)
         self._lib.q4lp_fill_target_script_bitset(self._h, out.ctypes.data_as(C.POINTER(C.c_uint64)))
-        return np.unpackbits(out.view(np.uint8), bitorder="little")[: self.vocab_size].astype(bool, copy=False)
+        return self._unpack_bitset(out)
+
+    def normal_byte_bool_mask(self) -> np.ndarray:
+        """Unpack native role-eligible (NORMAL=1 / BYTE=6) token mask into a 1-D bool array."""
+        out = np.empty(self.bit_words, dtype=np.uint64)
+        self._lib.q4lp_fill_normal_byte_bitset(self._h, out.ctypes.data_as(C.POINTER(C.c_uint64)))
+        return self._unpack_bitset(out)
 
     def sample_greedy(self, logits: np.ndarray, state: int, remaining_after: int, *, scalar: bool = False) -> tuple[int, int]:
         _check_u16_state(state, self.num_states)
@@ -354,13 +374,15 @@ class NativePolicySession:
         _check_u32_budget(max_tokens, "max_tokens")
         self._lib.lp_session_reset(self._sh, max_tokens)
 
-    def apply_dense_f32(self, logits: np.ndarray) -> tuple[int, np.ndarray]:
-        arr = _check_1d_f32(logits, self.engine.vocab_size, "logits").copy()
+    def apply_dense_f32(self, logits: np.ndarray, *, inplace: bool = False) -> tuple[int, np.ndarray]:
+        arr = _check_1d_f32(logits, self.engine.vocab_size, "logits")
+        if not inplace:
+            arr = arr.copy()
         st = int(self._lib.lp_session_apply_dense_f32(self._sh, arr.ctypes.data_as(C.POINTER(C.c_float)), len(arr)))
         return st, arr
 
     def accept_token(self, tok: int) -> int:
-        if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
+        if isinstance(tok, bool) or not isinstance(tok, int) or not (0 <= tok < self.engine.vocab_size):
             return STATUS_REJECTED_COMMIT
         return int(self._lib.lp_session_accept_token(self._sh, tok))
 
@@ -449,6 +471,8 @@ class PolicySession:
     """Python stateful sampler + commit barrier integrating PolicyEngine AND ExactSpanOverlay atomically."""
 
     def __init__(self, engine: PolicyEngine, literals: tuple[bytes, ...] = (), max_occurrences: tuple[int, ...] = ()):
+        if engine.vocab is None:
+            raise ValueError("PolicySession requires PolicyEngine with vocab")
         self.engine = engine
         self.overlay = ExactSpanOverlay(engine, literals, max_occurrences) if literals else None
         self.dfa_state: int = 0
@@ -517,12 +541,13 @@ class PolicySession:
                 return STATUS_OK, raw
             if self.span_locked:
                 return STATUS_REJECTED_COMMIT, b""
-            self.active_spans = frozenset()
 
         sc, new_st, _ = self.engine.commit_tokens(self.dfa_state, [token], remaining_before)
         if sc != STATUS_OK:
             return sc, b""
         self.dfa_state = new_st
+        if self.overlay is not None:
+            self.active_spans = frozenset()
         pub = b"" if token in self.engine.vocab.eos_ids else raw
         self.emitted_bytes.extend(pub)
         return STATUS_OK, pub
@@ -562,10 +587,35 @@ class VisibleStreamGuard:
         self.emitted_visible, self.emitted_thinking, self.emitted_tools = "", "", []
 
     def _verify_and_advance_visible(self, seg: str, *, final: bool) -> tuple[str, str]:
-        i, n = 0, len(seg)
+        if not seg:
+            return "", ""
         active_lits = [idx for idx in self._lit_order if self._lit_rem[idx] > 0]
+        if not active_lits:
+            # Vectorized fast path (>100x faster): if all codepoints are unconditional neutral/base,
+            # every char transitions independent of prior root; final root is determined by the last char.
+            cps = np.frombuffer(seg.encode("utf-32-le"), dtype="<u4")
+            classes = self._cls[cps]
+            if int(classes.min()) >= CP_NEUTRAL and int(classes.max()) <= CP_BASE_CYRL:
+                nxt = step_reference_root(0, int(cps[-1]), self._cls, self._num_roots)
+                if nxt is not None:
+                    self._vis_root = nxt
+                    return seg, ""
+            for ch in seg:
+                nxt = step_reference_root(self._vis_root, ord(ch), self._cls, self._num_roots)
+                if nxt is None:
+                    raise VisibleStreamViolation(f"forbidden char U+{ord(ch):04X} in visible output (profile={self.profile!r})")
+                self._vis_root = nxt
+            return seg, ""
+
+        i, n = 0, len(seg)
         max_lit_len = max((len(self.allowed_literals[idx]) for idx in active_lits), default=0)
         while i < n:
+            # Chunk-invariance: before committing any shorter match or single char, hold if seg[i:]
+            # is a proper prefix of ANY active literal (prevents '漢' beating '漢字' across chunk boundaries!).
+            if not final and max_lit_len > 1 and (n - i) < max_lit_len:
+                rem_slice = seg[i:]
+                if any(len(self.allowed_literals[idx]) > len(rem_slice) and self.allowed_literals[idx].startswith(rem_slice) for idx in active_lits):
+                    return seg[:i], rem_slice
             matched_idx = -1
             for idx in active_lits:
                 lit = self.allowed_literals[idx]
@@ -577,13 +627,10 @@ class VisibleStreamGuard:
                 self._lit_rem[matched_idx] -= 1
                 if self._lit_rem[matched_idx] == 0:
                     active_lits = [idx for idx in active_lits if idx != matched_idx]
+                    max_lit_len = max((len(self.allowed_literals[idx]) for idx in active_lits), default=0)
                 i += len(lit)
                 self._vis_root = 1
                 continue
-            if not final and max_lit_len > 1 and (n - i) < max_lit_len:
-                rem_slice = seg[i:]
-                if any(self.allowed_literals[idx].startswith(rem_slice) for idx in active_lits):
-                    return seg[:i], rem_slice
             nxt = step_reference_root(self._vis_root, ord(seg[i]), self._cls, self._num_roots)
             if nxt is None:
                 raise VisibleStreamViolation(f"forbidden char U+{ord(seg[i]):04X} in visible output (profile={self.profile!r})")

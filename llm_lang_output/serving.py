@@ -34,25 +34,27 @@ _SCRIPTS = {k: re.compile(p) for k, p in (
     ("kana", r"[\u3040-\u30FF]"), ("cyrl", r"[\u0400-\u052F]"), ("latn", r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]"),
 )}
 
+_KO_VERB = r"(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력"
+_EN_VERB = r"\b(?:answer|respond|reply|write|explain|summarize|output|speak|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+"
 _DIRECTIVES: tuple[tuple[str, re.Pattern[str]], ...] = tuple((k, re.compile(p, re.I)) for k, p in (
-    ("ko", r"(?:한국어|우리말|한글)(?:로만|만으로|으로만|로|만|으로)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력|말해|정리|응답|표시|사용(?:해|하|하세|하라))|\b(?:answer|respond|reply|write|explain|summarize|output|speak|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Korean\b|\buse\s+Korean\b|\bKorean\s+only\b"),
-    ("en", r"(?:영어|영문)(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력|말해|정리)|\b(?:answer|respond|reply|write|explain|summarize|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+English\b"),
-    ("de", r"독일어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+German\b|\bauf\s+Deutsch\b"),
-    ("fr", r"프랑스어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+French\b|\ben\s+fran[cç]ais\b"),
-    ("es", r"스페인어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Spanish\b|\ben\s+espa[nñ]ol\b"),
-    ("vi", r"베트남어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Vietnamese\b|bằng\s+tiếng\s+Việt"),
-    ("ru", r"러시아어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력|번역해)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Russian\b|на\s+русском"),
-    ("uk", r"우크라이나어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Ukrainian\b|українською"),
-    ("pl", r"폴란드어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|summarize|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Polish\b|\bpo\s+polsku\b"),
+    ("ko", r"(?:한국어|우리말|한글)(?:로만|만으로|으로만|로|만|으로)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력|말해|정리|응답|표시|사용(?:해|하|하세|하라))|" + _EN_VERB + r"Korean\b|\buse\s+Korean\b|\bKorean\s+only\b"),
+    ("en", r"(?:영어|영문)" + _KO_VERB + r"|말해|정리)|" + _EN_VERB + r"English\b"),
+    ("de", r"독일어" + _KO_VERB + r")|" + _EN_VERB + r"German\b|\bauf\s+Deutsch\b"),
+    ("fr", r"프랑스어" + _KO_VERB + r")|" + _EN_VERB + r"French\b|\ben\s+fran[cç]ais\b"),
+    ("es", r"스페인어" + _KO_VERB + r")|" + _EN_VERB + r"Spanish\b|\ben\s+espa[nñ]ol\b"),
+    ("vi", r"베트남어" + _KO_VERB + r")|" + _EN_VERB + r"Vietnamese\b|bằng\s+tiếng\s+Việt"),
+    ("ru", r"러시아어" + _KO_VERB + r"|번역해)|" + _EN_VERB + r"Russian\b|на\s+русском"),
+    ("uk", r"우크라이나어" + _KO_VERB + r")|" + _EN_VERB + r"Ukrainian\b|українською"),
+    ("pl", r"폴란드어" + _KO_VERB + r")|" + _EN_VERB + r"Polish\b|\bpo\s+polsku\b"),
     ("sr-Cyrl", r"\b(?:sr-Cyrl|Serbian\s+Cyrillic)\b|세르비아어\s*키릴"),
     ("sr-Latn", r"\b(?:sr-Latn|Serbian\s+Latin)\b|세르비아어\s*라틴"),
-    ("ja", r"일본어(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+Japanese\b|日本語で"),
-    ("zh-Hans", r"(?:중국어|간체자|간체)(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:answer|respond|reply|write|explain|translate(?:\s+\w+){0,3})\s+(?:only\s+)?(?:in|into)\s+(?:Simplified\s+)?Chinese\b|用(?:简体)?中文"),
-    ("zh-Hant", r"(?:번체자|번체|대만어)(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력)|\b(?:in|into)\s+Traditional\s+Chinese\b|用繁體中文"),
+    ("ja", r"일본어" + _KO_VERB + r")|" + _EN_VERB + r"Japanese\b|日本語で"),
+    ("zh-Hans", r"(?:중국어|간체자|간체)" + _KO_VERB + r")|" + _EN_VERB + r"(?:Simplified\s+)?Chinese\b|用(?:简体)?中文"),
+    ("zh-Hant", r"(?:번체자|번체|대만어)" + _KO_VERB + r")|\b(?:in|into)\s+Traditional\s+Chinese\b|用繁體中文"),
 ))
 
 _NEG_BEFORE_RE = re.compile(r"(?:\b(?:don'?t|do\s+not|never|not|avoid|stop)\s*)$", re.I)
-_NEG_AFTER_RE = re.compile(r"^(?:\w{0,4}(?:하지\s*말|하지\s*마|말고|말아|금지|안\s*돼|않))", re.I)
+_NEG_AFTER_RE = re.compile(r"^(?:\w{0,4}(?:지\s*말|지\s*마|말고|말아|금지|안\s*돼|않))", re.I)
 # Korean attributive/descriptive endings that indicate a MENTION rather than an imperative output directive
 # e.g., "일본어로 작성된 이유", "중국어로 출력되는 버그", "영어로 쓰인 로그"
 _ATTR_AFTER_RE = re.compile(r"^(?:된|되는|되어|되서|돼|됐|쓰인|인|적힌|나온|나오는|였던|이었|였|했던|하는\s*(?:버그|이유|문제|현상|오류|증상|로그|문서))")

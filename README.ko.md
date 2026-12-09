@@ -20,7 +20,7 @@
 | **`vLLM V1`** | 공식 `vllm.logits_processors` 엔트리포인트 (`pip install`) | **소형 모델 작동 점검만 완료 (실사용 미검증)** | `vLLM 0.24.0+cpu`(`Qwen/Qwen2.5-0.5B-Instruct`)에서 엔트리포인트 자동 로드 및 혼합 배치(`ko`/`ru`) 작동 점검 + HF 로짓 루프 한자 차단(`8자 → 0자`). **GPU·실사용 검증 기여 환영.** |
 | **`SGLang`** | `CustomLogitProcessor` (`__req__.output_ids` 상태 추적 + `complete_only` 폴백) | **소형 모델 작동 점검만 완료 (실사용 미검증)** | 설치된 `SGLang 1.0.0`에서 `dill` `to_str()`/`from_str()` 왕복 및 `__req__.output_ids` 구조 확인 + HF 로짓 루프(`8/6자 → 0자`). 라이브 GPU 서버 점검은 유휴 CUDA GPU 대기 중. **실사용 검증 기여 환영.** |
 | **`Strata`** | 전용 실서버 검증 저장소 | **실서버 검증 완료** | [qwen4-35B-lang-output](https://github.com/Burntgogi/qwen4-35B-lang-output) (`v0.3.0`), [qwen38-fn-ko-output](https://github.com/Burntgogi/qwen38-fn-ko-output) (`v0.2.4`). |
-| **`Project Maya` / `NInfer`** | 공통 `native/lang_policy_*.{hpp,cuh}` 재사용 | **로드맵 / 기여 환영** | 엔진 독립 C++/CUDA 핵심 헤더 재사용 가능(엔진별 얇은 브리지 연결 필요). |
+| **`Project Maya` / `NInfer`** | 공통 `native/lang_policy_*.hpp` 재사용 | **로드맵 / 기여 환영** | 엔진 독립 C++17/20 핵심 헤더 재사용 가능(엔진별 얇은 브리지 연결 필요). |
 
 ## 빠른 시작
 
@@ -91,7 +91,7 @@ llm-lang-output proxy --backend sglang --upstream http://127.0.0.1:30000 --table
 ## 문서 및 테스트
 
 - **[docs/engine-support.md](docs/engine-support.md)** — 검증 상세 기록, 토크나이저 적격성 기준, 알려진 제약, 기여 가이드.
-- **오프라인 테스트**: `pytest -v` (15건: Q4LP v4 동등성, UCD 17.0 전수 검증, C++ `llama_sampler_i` 하네스, HF/GGUF 토크나이저, 매니페스트 위변조 차단, `vLLM V1` 배치/스왑/`CH_TOOL`, `SGLang` 상태 추적 + `complete_only` 폴백, OpenAI SSE 프록시).
+- **오프라인 테스트**: `pytest -v` (43건: Q4LP v4 동등성·구조 검증, UCD 17.0 전수 검증, C++17/C++20 `llama_sampler_i` 하네스, HF/GGUF 토크나이저, 매니페스트 위변조 차단, `vLLM V1` 배치 상태 머신·스왑·롤백, `SGLang` 증분 체크포인트·격리, OpenAI 멀티라인 SSE 프록시·신뢰 경계).
 
 ## 라이선스
 

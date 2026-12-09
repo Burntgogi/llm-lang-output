@@ -73,6 +73,9 @@ LP_API void q4lp_fill_target_script_bitset(const void* h, uint64_t* out) {
     if (p && out && !p->target_script_bits.empty())
         std::memcpy(out, p->target_script_bits.data(), p->target_script_bits.size() * sizeof(uint64_t));
 }
+LP_API void q4lp_fill_normal_byte_bitset(const void* h, uint64_t* out) {
+    const auto* p = P(h); if (p && out) p->fill_normal_byte_bitset(out);
+}
 LP_API int32_t q4lp_sample_greedy(const void* h, const float* l, uint16_t st, uint32_t rem, int32_t* out) {
     const auto* p = P(h); return p ? p->sample_greedy(l, st, rem, out) : STATUS_INVALID_STATE;
 }
@@ -110,20 +113,22 @@ LP_API void q4lp_free_buf(uint8_t* buf) { delete[] buf; }
 LP_API uint64_t q4lp_verify_exhaustive_equivalence(const void* h, uint32_t max_budget) {
     const auto* p = P(h);
     if (!p || max_budget > 1024u) return UINT64_MAX;
-    uint64_t err = 0;
-    std::vector<uint64_t> bits(p->bit_words);
-    for (uint16_t st = 0; st < p->dfa.num_states; ++st) {
-        if (p->closing_distance[st] == DIST_INF) continue;
-        for (uint64_t rem = 0; rem <= uint64_t(max_budget); ++rem) {
-            p->fill_valid_bitset(st, uint32_t(rem), bits.data());
-            for (uint32_t t = 0; t < p->vocab_size; ++t) {
-                bool fast = ((bits[t >> 6] >> (t & 63u)) & 1ULL) != 0;
-                uint16_t nxt = p->advance_token(st, t);
-                err += (fast != (nxt != INVALID_STATE && p->closing_distance[nxt] <= rem));
+    try {
+        uint64_t err = 0;
+        std::vector<uint64_t> bits(p->bit_words);
+        for (uint16_t st = 0; st < p->dfa.num_states; ++st) {
+            if (p->closing_distance[st] == DIST_INF) continue;
+            for (uint64_t rem = 0; rem <= uint64_t(max_budget); ++rem) {
+                p->fill_valid_bitset(st, uint32_t(rem), bits.data());
+                for (uint32_t t = 0; t < p->vocab_size; ++t) {
+                    bool fast = ((bits[t >> 6] >> (t & 63u)) & 1ULL) != 0;
+                    uint16_t nxt = p->advance_token(st, t);
+                    err += (fast != (nxt != INVALID_STATE && p->closing_distance[nxt] <= rem));
+                }
             }
         }
-    }
-    return err;
+        return err;
+    } catch (...) { return UINT64_MAX; }
 }
 
 LP_API uint64_t q4lp_verify_all_codepoints(const void* h, const uint8_t* cp_class) {

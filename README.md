@@ -20,7 +20,7 @@ Eliminates cross-script leakage (e.g., unwanted Chinese Han characters in Korean
 | **`vLLM V1`** | Official `vllm.logits_processors` entry point (`pip install`) | **Smoke-Tested Only (CPU)** | Auto-discovered and run on `vLLM 0.24.0+cpu` (`Qwen/Qwen2.5-0.5B-Instruct`, mixed `ko`/`ru` batch) + HF logit-loop suppression (`8 Han → 0`). **Not production-verified; GPU testing & PRs welcome.** |
 | **`SGLang`** | `CustomLogitProcessor` (stateful via `__req__.output_ids` + `complete_only` fallback) | **Smoke-Tested Only (CPU)** | `dill` `to_str()`/`from_str()` round-trip & `__req__.output_ids` verified on installed `SGLang 1.0.0` + HF logit-loop (`8/6 Han → 0`). Live SGLang GPU server smoke pending idle CUDA GPU. **Not production-verified; contributions welcome.** |
 | **`Strata`** | Dedicated production repos | **Production Verified** | See [qwen4-35B-lang-output](https://github.com/Burntgogi/qwen4-35B-lang-output) (`v0.3.0`) & [qwen38-fn-ko-output](https://github.com/Burntgogi/qwen38-fn-ko-output) (`v0.2.4`). |
-| **`Project Maya` / `NInfer`** | Shared `native/lang_policy_*.{hpp,cuh}` | **Roadmap / Community** | Reuse engine-agnostic C++/CUDA headers; thin engine bridge needed. |
+| **`Project Maya` / `NInfer`** | Shared `native/lang_policy_*.hpp` | **Roadmap / Community** | Reuse engine-agnostic C++17/20 core headers; thin engine bridge needed. |
 
 ## Quick Start
 
@@ -94,7 +94,7 @@ llm-lang-output proxy --backend sglang --upstream http://127.0.0.1:30000 --table
 
 - **[docs/engine-support.md](docs/engine-support.md)** — Detailed verification evidence, tokenizer qualification rules, known limitations, and contributor guide.
 - **16 UCD 17.0 Profiles**: `ko`, `ko-cjk`, `en`, `de`, `fr`, `es`, `pl`, `vi`, `sr-Latn`, `ru`, `uk`, `sr-Cyrl`, `ru-strict-script`, `ja`, `zh-Hans`, `zh-Hant`.
-- **Tests**: `pytest -v` runs 15 offline unit tests (Q4LP v4 parity, exhaustive UCD 17.0, C++ `llama_sampler_i` harness, HF/GGUF tokenizers, manifest tampering, `vLLM V1` BatchUpdate/swaps/CH_TOOL, `SGLang` stateful + `complete_only` fallback, OpenAI SSE proxy).
+- **Tests**: `pytest -v` runs 43 offline unit, differential, and Hypothesis property tests (Q4LP v4 parity & structural fuzzing, exhaustive UCD 17.0, C++17 & C++20 `llama_sampler_i` harness, HF/GGUF tokenizers, manifest tampering, `vLLM V1` BatchUpdate state machine/swaps/rollbacks, `SGLang` incremental checkpoints & isolation, OpenAI multi-line SSE proxy & trust boundary).
 
 ## License
 

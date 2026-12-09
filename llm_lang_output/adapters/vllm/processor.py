@@ -1,32 +1,27 @@
 """vLLM V1 batch-level LogitsProcessor plugin for llm-lang-output.
 
-Implements Astra's verified Phase 3 specification:
 - Loaded via `pyproject.toml` `[project.entry-points."vllm.logits_processors"]` or CLI `--logits-processors`.
 - `is_argmax_invariant() -> False` so greedy requests also invoke policy masking & MTHR.
-- Tracks per-request `(dfa_state, channel, remaining, consumed_len, mthr_delta, mthr_margin, tool_tokens)`
-  across `BatchUpdate.added`, `BatchUpdate.removed`, `BatchUpdate.moved` (atomic swap handling!).
-- Reconciles new committed tokens from the request's `output_token_ids` reference on EVERY `apply()`
-  call (even when `update_state(None)` is called with no membership change!), consuming 0 tokens on chunked prefill.
-- Device-resident Boolean root masks (~250 KB/root) + target_script masks cached on `device` per profile;
-  applies hard masking + Margin-Aware MTHR (`max_forbid > max_valid + margin`) on device without host sync!
-- Fail-closed on NaN / +inf / empty support / budget exceeded.
+- Applies `BatchUpdate` in upstream vLLM V1 order: `removed` -> `added` -> sequential immediate `moved`
+  (preserving exact row identity across unprotected swaps and overlapping moves).
+- Reconciles `output_token_ids` on every `apply()` with prefix-snapshot verification (detects both
+  shortened retractions and equal-length suffix replacements) using native-exact transition rules.
 
 NOTE: Smoke-verified on a small model only (NOT production-verified). Community testing & PRs welcome.
 """
 from __future__ import annotations
-from dataclasses import dataclass
-import os
+from dataclasses import dataclass, field
 from typing import Any
 import numpy as np
 
 try:
     import torch
-except ImportError as _e:  # pragma: no cover
+except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
 try:
     from vllm.v1.sample.logits_processor import BatchUpdate, LogitsProcessor as _VllmBase
-except Exception:  # pragma: no cover — allows offline unit testing or newer vLLM layouts
+except Exception:  # pragma: no cover
     try:
         from vllm.sample.logits_processor import BatchUpdate, LogitsProcessor as _VllmBase  # type: ignore[import-not-found,no-redef]
     except Exception:
@@ -34,16 +29,26 @@ except Exception:  # pragma: no cover — allows offline unit testing or newer v
         class _VllmBase:  # type: ignore[no-redef]
             pass
 
-from ...engine import CHAN_TOOL, CHAN_VIS, INVALID_STATE, PolicyEngine
+from ...engine import CHAN_TOOL, CHAN_VIS, PolicyEngine
 from ...manifest import OperatorTableRegistry
+from .._tensor_common import (
+    DeviceProfileCache,
+    apply_row_policy,
+    parse_max_tokens,
+    parse_tool_pair,
+    resolve_table_dir,
+    step_committed_token,
+)
 
 
 @dataclass
 class _ReqPolicyState:
     profile: str
     engine: PolicyEngine
-    output_token_ids: list[int]  # live reference supplied by vLLM V1 BatchUpdate.added
-    consumed_len: int = 0
+    cache: DeviceProfileCache
+    output_token_ids: list[int]
+    initial_max_tokens: int
+    consumed: list[int] = field(default_factory=list)
     dfa_state: int = 0
     channel: int = CHAN_VIS
     remaining: int = 4096
@@ -53,50 +58,6 @@ class _ReqPolicyState:
     tool_close_id: int | None = None
     extra_allow: tuple[int, ...] = ()
     error: str | None = None
-
-
-class _DeviceProfileCache:
-    """Device-resident Boolean masks for a single compiled profile (zero per-step host copy)."""
-
-    def __init__(self, engine: PolicyEngine, device: Any):
-        assert torch is not None
-        self.engine = engine
-        self.device = device
-        self.vocab_size = engine.vocab_size
-        self.num_roots = engine.num_roots
-        # Pre-unpack root complete masks [num_roots, V] (bool) & target_script_mask [V] (bool)
-        root_np = np.zeros((engine.num_roots, engine.vocab_size), dtype=bool)
-        for r in range(engine.num_roots):
-            # rem_after=0 gives exact root_complete_bits (no partial edges)
-            root_np[r] = engine.valid_bool_mask(r, 0)
-        self.root_complete = torch.from_numpy(root_np).to(device=device, dtype=torch.bool)
-        self.target_script = torch.from_numpy(engine.target_script_bool_mask()).to(device=device, dtype=torch.bool)
-        # Normal/byte mask (for full-domain max_forbid computation excluding controls/EOG)
-        # Approximate via complement of EOS + normal tokens; exact normal/byte mask cached from root_complete union + vocab
-        self._partial_cache: dict[tuple[int, int], Any] = {}
-        self._tool_mask: Any | None = None
-
-    def get_allowed_mask(self, state: int, rem_after: int) -> Any:
-        assert torch is not None
-        if state < self.num_roots:
-            # Cap rem_after at max_closing_dist so cache has at most num_roots * (max_closing_dist + 1) entries
-            capped = min(rem_after, self.engine.max_closing_dist)
-            if capped == 0 or self.engine.root_partial_edge_count == 0:
-                return self.root_complete[state]
-            key = (state, capped)
-            m = self._partial_cache.get(key)
-            if m is None:
-                m = torch.from_numpy(self.engine.valid_bool_mask(state, capped)).to(device=self.device, dtype=torch.bool)
-                self._partial_cache[key] = m
-            return m
-        # Mid-UTF-8 continuation state (sparse, rare)
-        capped = min(rem_after, self.engine.max_closing_dist)
-        key = (state, capped)
-        m = self._partial_cache.get(key)
-        if m is None:
-            m = torch.from_numpy(self.engine.valid_bool_mask(state, capped)).to(device=self.device, dtype=torch.bool)
-            self._partial_cache[key] = m
-        return m
 
 
 class LangPolicyLogitsProcessor(_VllmBase):
@@ -117,11 +78,11 @@ class LangPolicyLogitsProcessor(_VllmBase):
         self.vllm_config = vllm_config
         self.is_pin_memory = is_pin_memory
         self.device = device if device is not None else torch.device("cpu")
-        tdir = table_dir or os.environ.get("LLM_LANG_POLICY_DIR") or os.environ.get("LLAMA_LANG_POLICY_DIR") or os.environ.get("STRATA_Q4LP_DIR")
+        tdir = resolve_table_dir(table_dir)
         self.registry: OperatorTableRegistry | None = registry
         if self.registry is None and tdir:
             self.registry = OperatorTableRegistry(tdir)
-        self._dev_cache: dict[str, _DeviceProfileCache] = {}
+        self._dev_cache: dict[tuple[int, str], DeviceProfileCache] = {}
         self._req_states: dict[int, _ReqPolicyState] = {}
         self.stats = {"apply_rows": 0, "forbid_top1_blocked": 0, "mthr_triggered": 0, "tool_rows": 0}
 
@@ -138,19 +99,21 @@ class LangPolicyLogitsProcessor(_VllmBase):
                 v = float(extra[k])
                 if not np.isfinite(v) or v < 0.0:
                     raise ValueError(f"{k} must be finite >= 0")
+        if "lang_policy_max_tokens" in extra and extra["lang_policy_max_tokens"] is not None:
+            parse_max_tokens(extra["lang_policy_max_tokens"])
 
     def is_argmax_invariant(self) -> bool:
-        # Must run on greedy requests too!
         return False
 
-    def _get_device_cache(self, profile: str) -> tuple[PolicyEngine, _DeviceProfileCache]:
+    def _get_device_cache(self, profile: str) -> tuple[PolicyEngine, DeviceProfileCache]:
         if self.registry is None:
             raise RuntimeError("LangPolicyLogitsProcessor: LLM_LANG_POLICY_DIR not configured")
         eng = self.registry.get(profile)
-        dc = self._dev_cache.get(profile)
+        key = (id(eng), profile)
+        dc = self._dev_cache.get(key)
         if dc is None:
-            dc = _DeviceProfileCache(eng, self.device)
-            self._dev_cache[profile] = dc
+            dc = DeviceProfileCache(eng, self.device, self.registry.manifest.eos_ids)
+            self._dev_cache[key] = dc
         return eng, dc
 
     def _make_req_state(self, params: Any, output_token_ids: list[int]) -> _ReqPolicyState | None:
@@ -160,103 +123,60 @@ class LangPolicyLogitsProcessor(_VllmBase):
         profile = extra.get("lang_policy_profile")
         if not profile:
             return None
-        eng, _ = self._get_device_cache(str(profile))
-        max_toks = int(extra.get("lang_policy_max_tokens") or getattr(params, "max_tokens", None) or 4096)
+        eng, dc = self._get_device_cache(str(profile))
+        raw_max = extra["lang_policy_max_tokens"] if "lang_policy_max_tokens" in extra else getattr(params, "max_tokens", None)
+        max_toks = parse_max_tokens(raw_max, fallback=4096)
         mthr_delta = float(extra.get("lang_policy_mthr_delta", 2.0))
         mthr_margin = float(extra.get("lang_policy_mthr_margin", 0.5))
-        t_open = extra.get("lang_policy_tool_open_id")
-        t_close = extra.get("lang_policy_tool_close_id")
-        if t_open is not None and t_close is not None:
-            t_open, t_close = int(t_open), int(t_close)
-            if not (0 <= t_open < eng.vocab_size and 0 <= t_close < eng.vocab_size and t_open != t_close):
-                t_open = t_close = None
-        else:
-            t_open = t_close = None
+        if not np.isfinite(mthr_delta) or mthr_delta < 0.0 or not np.isfinite(mthr_margin) or mthr_margin < 0.0:
+            raise ValueError("invalid MTHR params")
+        t_open, t_close = parse_tool_pair(
+            extra.get("lang_policy_tool_open_id"), extra.get("lang_policy_tool_close_id"), eng.vocab_size, dc.eos_set
+        )
         ea = tuple(int(x) for x in (extra.get("lang_policy_extra_allow") or ()) if 0 <= int(x) < eng.vocab_size)
         st = _ReqPolicyState(
-            profile=str(profile),
-            engine=eng,
-            output_token_ids=output_token_ids,
-            consumed_len=0,
-            dfa_state=0,
-            channel=CHAN_VIS,
-            remaining=max(1, max_toks),
-            mthr_delta=mthr_delta,
-            mthr_margin=mthr_margin,
-            tool_open_id=t_open,
-            tool_close_id=t_close,
-            extra_allow=ea,
+            profile=str(profile), engine=eng, cache=dc, output_token_ids=output_token_ids,
+            initial_max_tokens=max_toks, remaining=max_toks,
+            mthr_delta=mthr_delta, mthr_margin=mthr_margin,
+            tool_open_id=t_open, tool_close_id=t_close, extra_allow=ea,
         )
-        # If restored/preempted request already carries prior generated output_token_ids, replay them now!
         self._reconcile(st)
         return st
 
     def _reconcile(self, st: _ReqPolicyState) -> None:
-        """Advance DFA + CH_TOOL + budget by any newly committed output_token_ids since last step."""
-        cur_len = len(st.output_token_ids)
-        if cur_len < st.consumed_len:
-            # Request was retracted/replayed from an earlier prefix -> replay cleanly from root 0
+        """Advance DFA + CH_TOOL + budget on monotonic appends; replay cleanly on any retraction or suffix replacement."""
+        out = st.output_token_ids
+        cur_len = len(out)
+        prev_len = len(st.consumed)
+        if cur_len < prev_len or (prev_len > 0 and out[:prev_len] != st.consumed):
             st.dfa_state = 0
             st.channel = CHAN_VIS
-            st.remaining = max(1, st.remaining + st.consumed_len)
-            st.consumed_len = 0
+            st.remaining = st.initial_max_tokens
+            st.consumed.clear()
             st.error = None
-        while st.consumed_len < cur_len:
-            tok = int(st.output_token_ids[st.consumed_len])
-            st.consumed_len += 1
-            if st.remaining <= 0:
-                st.error = "budget_exceeded"
+            prev_len = 0
+        if st.error is not None:
+            return
+        for idx in range(prev_len, cur_len):
+            tok = int(out[idx])
+            try:
+                st.dfa_state, st.channel, st.remaining = step_committed_token(
+                    st.engine, st.dfa_state, st.channel, st.remaining, tok,
+                    st.tool_open_id, st.tool_close_id, st.extra_allow,
+                    st.cache.eos_set, st.cache.normal_byte_np,
+                )
+            except RuntimeError as exc:
+                st.error = str(exc)
                 return
-            rem_after = st.remaining - 1
-            st.remaining = rem_after
-            if st.channel == CHAN_TOOL:
-                if st.tool_close_id is not None and tok == st.tool_close_id:
-                    st.channel = CHAN_VIS
-                    st.dfa_state = 0
-                continue
-            if st.tool_open_id is not None and tok == st.tool_open_id:
-                st.channel = CHAN_TOOL
-                st.dfa_state = 0
-                continue
-            if tok in st.extra_allow and st.dfa_state < st.engine.num_roots and not st.engine.is_allowed(st.dfa_state, tok, rem_after):
-                st.dfa_state = 0
-                continue
-            nxt = st.engine.advance_token(st.dfa_state, tok)
-            if nxt == INVALID_STATE:
-                st.error = f"rejected_commit_token_{tok}"
-                return
-            st.dfa_state = nxt
+            st.consumed.append(tok)
 
     def update_state(self, batch_update: Any) -> None:
         if batch_update is None:
             return
-        # 1. Remove finished requests
+        # Upstream vLLM V1 contract order: 1. removed -> 2. added -> 3. moved (sequential, immediate!)
         for idx in getattr(batch_update, "removed", ()):
             self._req_states.pop(idx, None)
-        # 2. Apply moves atomically (handles cycles & swaps!)
-        moved = getattr(batch_update, "moved", ())
-        if moved:
-            snapshot = {}
-            for item in moved:
-                src, dst = item[0], item[1]
-                # vLLM V1 MoveDirection: UNIDIRECTIONAL moves src->dst; SWAP exchanges src<->dst
-                direction = item[2] if len(item) > 2 else None
-                dir_name = getattr(direction, "name", str(direction)) if direction is not None else "UNIDIRECTIONAL"
-                if "SWAP" in dir_name:
-                    s_val = self._req_states.pop(src, None)
-                    d_val = self._req_states.pop(dst, None)
-                    if s_val is not None:
-                        snapshot[dst] = s_val
-                    if d_val is not None:
-                        snapshot[src] = d_val
-                else:
-                    s_val = self._req_states.pop(src, None)
-                    if s_val is not None:
-                        snapshot[dst] = s_val
-            self._req_states.update(snapshot)
-        # 3. Add new requests
         for item in getattr(batch_update, "added", ()):
-            # vLLM V1 tuple: (index, sampling_params, prompt_token_ids, output_token_ids)
             idx, params = item[0], item[1]
             out_ids = item[3] if len(item) >= 4 else item[2]
             req_st = self._make_req_state(params, out_ids)
@@ -264,91 +184,49 @@ class LangPolicyLogitsProcessor(_VllmBase):
                 self._req_states[idx] = req_st
             else:
                 self._req_states.pop(idx, None)
+        for item in getattr(batch_update, "moved", ()):
+            src, dst = item[0], item[1]
+            direction = item[2] if len(item) > 2 else None
+            dir_name = getattr(direction, "name", str(direction)) if direction is not None else "UNIDIRECTIONAL"
+            if "SWAP" in dir_name:
+                s_val = self._req_states.pop(src, None)
+                d_val = self._req_states.pop(dst, None)
+                if s_val is not None:
+                    self._req_states[dst] = s_val
+                if d_val is not None:
+                    self._req_states[src] = d_val
+            else:
+                s_val = self._req_states.pop(src, None)
+                if s_val is not None:
+                    self._req_states[dst] = s_val
+                else:
+                    self._req_states.pop(dst, None)
 
     def apply(self, logits: Any) -> Any:
         if not self._req_states:
             return logits
         assert torch is not None
-        n_rows, v_dim = logits.shape
-        ninf = float("-inf")
+        n_rows = int(logits.shape[0])
         for row_idx, st in self._req_states.items():
             if row_idx >= n_rows:
                 continue
             self._reconcile(st)
             if st.error is not None:
                 raise RuntimeError(f"llm-lang-output request row {row_idx} failed: {st.error}")
-            if st.remaining <= 0:
-                raise RuntimeError(f"llm-lang-output request row {row_idx}: budget_exceeded")
             self.stats["apply_rows"] += 1
-            rem_after = st.remaining - 1
-            row = logits[row_idx]
-            V = min(v_dim, st.engine.vocab_size)
-            row_v = row[:V]
-
             if st.channel == CHAN_TOOL:
                 self.stats["tool_rows"] += 1
-                assert st.tool_close_id is not None and st.tool_open_id is not None
-                if rem_after == 0:
-                    allowed = torch.zeros(V, dtype=torch.bool, device=row.device)
-                    allowed[st.tool_close_id] = True
-                else:
-                    allowed = torch.ones(V, dtype=torch.bool, device=row.device)
-                    allowed[st.tool_open_id] = False
-                    if self.registry is not None:
-                        for eid in self.registry.manifest.eos_ids:
-                            if 0 <= eid < V:
-                                allowed[eid] = False
-                row_v.masked_fill_(~allowed, ninf)
-                if V < v_dim:
-                    row[V:].fill_(ninf)
-                continue
-
-            _, dc = self._get_device_cache(st.profile)
-            allowed = dc.get_allowed_mask(st.dfa_state, rem_after)
-            if allowed.device != row.device:
-                allowed = allowed.to(row.device)
-            need_clone = (
-                (st.tool_open_id is not None and st.dfa_state < st.engine.num_roots and rem_after >= 1)
-                or (bool(st.extra_allow) and st.dfa_state < st.engine.num_roots)
-            )
-            if need_clone:
-                allowed = allowed.clone()
-                if st.tool_open_id is not None and st.dfa_state < st.engine.num_roots and rem_after >= 1 and st.tool_open_id < V:
-                    allowed[st.tool_open_id] = True
-                if st.dfa_state < st.engine.num_roots:
-                    for tid in st.extra_allow:
-                        if 0 <= tid < V:
-                            allowed[tid] = True
-
-            # Check NaN / +inf on allowed tokens & empty support (fail-closed)
-            allowed_vals = row_v[allowed]
-            if torch.isnan(allowed_vals).any() or torch.isposinf(allowed_vals).any():
-                raise RuntimeError(f"llm-lang-output row {row_idx}: non_finite_logit")
-            finite_allowed = allowed_vals[torch.isfinite(allowed_vals)]
-            if finite_allowed.numel() == 0:
-                raise RuntimeError(f"llm-lang-output row {row_idx}: empty_support")
-
-            # Compute full-domain MTHR on device before masking forbidden logits
-            do_mthr = False
-            if st.mthr_delta > 0.0 and st.dfa_state < st.engine.num_roots:
-                max_valid = finite_allowed.max()
-                forbid_vals = row_v[~allowed]
-                forbid_finite = forbid_vals[torch.isfinite(forbid_vals)]
-                if forbid_finite.numel() > 0:
-                    max_forbid = forbid_finite.max()
-                    if bool((max_forbid > max_valid).item()):
-                        self.stats["forbid_top1_blocked"] += 1
-                        if bool((max_forbid > max_valid + st.mthr_margin).item()):
-                            self.stats["mthr_triggered"] += 1
-                            do_mthr = True
-
-            row_v.masked_fill_(~allowed, ninf)
-            if V < v_dim:
-                row[V:].fill_(ninf)
-
-            if do_mthr:
-                ts_mask = dc.target_script if dc.target_script.device == row.device else dc.target_script.to(row.device)
-                boost_mask = allowed & ts_mask[:V] & torch.isfinite(row_v)
-                row_v[boost_mask] += st.mthr_delta
-
+            try:
+                fb, mt = apply_row_policy(
+                    logits[row_idx], st.engine, st.cache,
+                    st.dfa_state, st.channel, st.remaining,
+                    st.mthr_delta, st.mthr_margin,
+                    st.tool_open_id, st.tool_close_id, st.extra_allow,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"llm-lang-output row {row_idx}: {exc}") from exc
+            if fb:
+                self.stats["forbid_top1_blocked"] += 1
+            if mt:
+                self.stats["mthr_triggered"] += 1
         return logits

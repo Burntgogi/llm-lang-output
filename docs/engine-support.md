@@ -54,4 +54,4 @@ Every compiled directory writes a trusted `manifest.json` binding each `.q4lp` S
 We actively welcome PRs and test reports for:
 1. **CUDA GPU smoke & throughput benchmarks** for `vLLM V1` (including newer vLLM module layouts) and `SGLang` (`--enable-custom-logit-processor` behind `llm-lang-output proxy`).
 2. **`llama.cpp` CUDA + newer build anchor updates** (and speculative-rollback verification).
-3. **`Project Maya` and `NInfer` adapters** reusing `native/lang_policy_dfa.hpp`, `native/lang_policy_session.hpp`, and `native/lang_policy_gpu.cuh`.
+3. **`Project Maya` and `NInfer` adapters** reusing `native/lang_policy_dfa.hpp` and `native/lang_policy_session.hpp`.

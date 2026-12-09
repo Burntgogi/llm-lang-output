@@ -29,6 +29,7 @@ LP_API int32_t  q4lp_is_allowed(const void* h, uint16_t st, uint32_t t, uint32_t
 LP_API void     q4lp_fill_valid_bitset(const void* h, uint16_t st, uint32_t rem, uint64_t* out);
 LP_API void     q4lp_fill_complete_only_bitset(const void* h, uint64_t* out);
 LP_API void     q4lp_fill_target_script_bitset(const void* h, uint64_t* out);
+LP_API void     q4lp_fill_normal_byte_bitset(const void* h, uint64_t* out);
 LP_API int32_t  q4lp_sample_greedy(const void* h, const float* l, uint16_t st, uint32_t rem, int32_t* out);
 LP_API int32_t  q4lp_sample_greedy_scalar(const void* h, const float* l, uint16_t st, uint32_t rem, int32_t* out);
 LP_API int32_t  q4lp_sample_greedy_mthr(const void* h, const float* l, uint16_t st, uint32_t rem,

@@ -1,23 +1,29 @@
-"""Lightweight OpenAI-compatible HTTP routing proxy for llama-server, vLLM V1, and SGLang.
+"""Fail-closed OpenAI-compatible HTTP routing proxy for llama-server, vLLM V1, and SGLang.
 
 Owns:
-- Script Lattice (Invariant U) routing via `serving.resolve_language_plan`
-- Operator manifest/profile registry enforcement (strips untrusted client privilege fields)
-- Typed streaming & non-streaming `VisibleStreamGuard` validation
+- Strict public route allowlist (GET /v1/models, /health; POST /v1/chat/completions)
+- Script Lattice (Invariant U) routing via `serving.resolve_language_plan` (with `tools_present`)
+- Operator manifest/profile registry enforcement (deep-copies & strips untrusted client privilege fields)
+- Per-choice multi-line SSE event framing & non-streaming `VisibleStreamGuard` + `sealed` drift verification
 - Privacy-safe JSONL telemetry (zero prompt text)
 - Engine-specific backend injection (`llama_cpp`, `vllm`, `sglang`)
 """
 from __future__ import annotations
+import copy
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 from .engine import VisibleStreamGuard, VisibleStreamViolation
 from .manifest import OperatorTableRegistry
-from .serving import RequestPolicyPlan, resolve_language_plan
+from .serving import RequestPolicyPlan, append_routing_telemetry, evaluate_language_drift, resolve_language_plan
+
+_ALLOWED_GET_PATHS = frozenset(("/v1/models", "/health"))
+_ALLOWED_POST_PATHS = frozenset(("/v1/chat/completions",))
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,24 @@ class ProxyConfig:
     telemetry_log: Path | None = None
     sglang_processor_str: str | None = None
     api_key: str | None = None
+
+
+def _normalize_route(raw_path: str) -> str | None:
+    parsed = urllib.parse.urlsplit(raw_path)
+    path = parsed.path or "/"
+    if ".." in path.split("/") or "//" in path:
+        return None
+    return path.rstrip("/") or "/"
+
+
+def _resolve_budget(body: dict[str, Any]) -> int:
+    for key in ("max_completion_tokens", "max_tokens", "n_predict"):
+        val = body.get(key)
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"invalid {key}: must be non-negative integer")
+            return val
+    return 4096
 
 
 def _strip_untrusted_backend_fields(body: dict[str, Any]) -> None:
@@ -53,10 +77,9 @@ def inject_backend_policy(
     plan: RequestPolicyPlan,
     cfg: ProxyConfig,
 ) -> dict[str, Any]:
-    """Return a clean copy of the OpenAI request body with engine-specific policy parameters injected."""
-    out = dict(body)
+    """Return a clean deep copy of the OpenAI request body with engine-specific policy parameters injected."""
+    out = copy.deepcopy(body)
     _strip_untrusted_backend_fields(out)
-    # Remove our top-level wrapper key so strict OpenAI backends don't reject unknown fields
     out.pop("language_policy", None)
     if plan.mode == "off" or not plan.profile:
         return out
@@ -66,82 +89,155 @@ def inject_backend_policy(
     has_tools = bool(out.get("tools"))
     tool_open = manifest.tool_open_id if has_tools else None
     tool_close = manifest.tool_close_id if has_tools else None
-    # Collect privileged structural control tokens (<think>, </think>) if present in manifest
-    max_tokens = out.get("max_completion_tokens") or out.get("max_tokens") or out.get("n_predict") or 4096
+    max_tokens = _resolve_budget(out)
+
+    fields: dict[str, Any] = {
+        "profile": plan.profile,
+        "mthr_delta": mthr,
+        "mthr_margin": cfg.mthr_margin,
+        "max_tokens": max_tokens,
+    }
+    if tool_open is not None and tool_close is not None:
+        fields["tool_open_id"] = int(tool_open)
+        fields["tool_close_id"] = int(tool_close)
 
     if cfg.backend == "llama_cpp":
-        lp_payload: dict[str, Any] = {
-            "profile": plan.profile,
-            "mthr_delta": mthr,
-            "mthr_margin": cfg.mthr_margin,
-            "max_tokens": int(max_tokens),
-        }
-        if tool_open is not None and tool_close is not None:
-            lp_payload["tool_open_id"] = int(tool_open)
-            lp_payload["tool_close_id"] = int(tool_close)
-        out["lang_policy"] = lp_payload
+        out["lang_policy"] = fields
     elif cfg.backend == "vllm":
         xargs = dict(out.get("vllm_xargs") or {})
-        xargs["lang_policy_profile"] = plan.profile
-        xargs["lang_policy_mthr_delta"] = mthr
-        xargs["lang_policy_mthr_margin"] = cfg.mthr_margin
-        xargs["lang_policy_max_tokens"] = int(max_tokens)
-        if tool_open is not None and tool_close is not None:
-            xargs["lang_policy_tool_open_id"] = int(tool_open)
-            xargs["lang_policy_tool_close_id"] = int(tool_close)
+        for k, v in fields.items():
+            xargs[f"lang_policy_{k}"] = v
         out["vllm_xargs"] = xargs
     elif cfg.backend == "sglang":
-        if cfg.sglang_processor_str:
-            out["custom_logit_processor"] = cfg.sglang_processor_str
-        cparams: dict[str, Any] = {
-            "lang_policy_profile": plan.profile,
-            "lang_policy_mthr_delta": mthr,
-            "lang_policy_mthr_margin": cfg.mthr_margin,
-            "lang_policy_max_tokens": int(max_tokens),
-        }
-        if tool_open is not None and tool_close is not None:
-            cparams["lang_policy_tool_open_id"] = int(tool_open)
-            cparams["lang_policy_tool_close_id"] = int(tool_close)
-        out["custom_params"] = cparams
+        if not cfg.sglang_processor_str:
+            raise ValueError("sglang backend requires serialized sglang_processor_str")
+        out["custom_logit_processor"] = cfg.sglang_processor_str
+        out["custom_params"] = {f"lang_policy_{k}": v for k, v in fields.items()}
     else:
         raise ValueError(f"Unknown backend: {cfg.backend!r}")
     return out
 
 
 def prepare_request(body: dict[str, Any], cfg: ProxyConfig) -> tuple[RequestPolicyPlan, dict[str, Any]]:
+    if not isinstance(body, dict):
+        raise ValueError("request body must be a JSON object")
+    if cfg.backend == "sglang" and not cfg.sglang_processor_str:
+        raise ValueError("sglang backend requires serialized sglang_processor_str")
     messages = body.get("messages") or []
+    if not isinstance(messages, list):
+        raise ValueError("messages must be an array")
+    tools = body.get("tools") or []
+    tools_present = bool(tools)
     plan = resolve_language_plan(
-        body,
+        dict(body),
         messages,
         operator_enabled=True,
         engine_certified=True,
+        tools_present=tools_present,
         default_profile=cfg.default_profile,
         available_profiles=cfg.registry.available_profiles,
     )
+    if plan.mode == "sealed" and bool(body.get("stream")):
+        raise ValueError("sealed mode does not support streaming responses (buffering required)")
     if plan.mode != "off" and plan.profile and plan.profile not in cfg.registry.available_profiles:
         if plan.mode in ("strict", "sealed"):
             raise ValueError(f"Requested profile {plan.profile!r} not compiled in registry")
         plan = RequestPolicyPlan("off", None, None, (), None, True, "profile-unavailable", "off/unavailable")
     forwarded = inject_backend_policy(body, plan, cfg)
+    if cfg.telemetry_log is not None:
+        append_routing_telemetry(
+            plan,
+            tools_present=tools_present,
+            n_tools=len(tools) if isinstance(tools, list) else 0,
+            n_messages=len(messages),
+            log_path=str(cfg.telemetry_log),
+        )
     return plan, forwarded
 
 
-def validate_nonstream_response(payload: dict[str, Any], plan: RequestPolicyPlan) -> dict[str, Any]:
-    """Validate visible text on non-streaming OpenAI chat completion response."""
-    if plan.mode == "off" or not plan.profile:
-        return payload
-    guard = VisibleStreamGuard(
+def _make_choice_guard(plan: RequestPolicyPlan) -> VisibleStreamGuard:
+    assert plan.profile is not None
+    return VisibleStreamGuard(
         plan.profile,
         allowed_literals=plan.preserve_literals,
         literal_max_occurrences=tuple(32 for _ in plan.preserve_literals) if plan.preserve_literals else None,
     )
-    for choice in payload.get("choices") or []:
-        msg = choice.get("message") or {}
-        content = msg.get("content")
-        if isinstance(content, str) and content:
-            guard.feed_typed_visible(content)
+
+
+def _extract_visible_text_strict(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("text", "output_text") and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                raise VisibleStreamViolation(f"unsupported visible content part: {type(item).__name__}")
+        return "".join(parts)
+    raise VisibleStreamViolation(f"unsupported visible content type: {type(content).__name__}")
+
+
+def validate_nonstream_response(payload: dict[str, Any], plan: RequestPolicyPlan) -> dict[str, Any]:
+    """Validate visible text per choice on non-streaming OpenAI chat completion response."""
+    if plan.mode == "off" or not plan.profile:
+        return payload
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        raise VisibleStreamViolation("missing choices array in protected response")
+    for choice in choices:
+        if not isinstance(choice, dict):
+            raise VisibleStreamViolation("malformed choice object")
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            raise VisibleStreamViolation("missing message object in choice")
+        text = _extract_visible_text_strict(msg.get("content"))
+        guard = _make_choice_guard(plan)
+        if text:
+            guard.feed_typed_visible(text)
             guard.finish_typed_visible()
+        if plan.mode == "sealed" and plan.target_language:
+            if not guard.emitted_visible.strip():
+                raise VisibleStreamViolation("sealed response has empty visible text")
+            rem_vis = guard.emitted_visible
+            for lit in sorted(plan.preserve_literals, key=len, reverse=True):
+                if lit not in rem_vis:
+                    raise VisibleStreamViolation(f"sealed preserve literal missing: {lit!r}")
+                rem_vis = rem_vis.replace(lit, "\x00", 1)
+            verdict = evaluate_language_drift(
+                guard.emitted_visible, plan.target_language, protected_literals=plan.preserve_literals,
+            )
+            if not verdict.passed:
+                raise VisibleStreamViolation(f"sealed drift check failed: status={verdict.status}")
     return payload
+
+
+def _iter_sse_events(stream: Any):
+    """Frame complete SSE events per WHATWG EventSource spec (handles LF/CRLF and multi-line data:)."""
+    data_lines: list[str] = []
+    other_lines: list[bytes] = []
+    for raw_line in stream:
+        stripped = raw_line.rstrip(b"\r\n")
+        if stripped == b"":
+            if data_lines or other_lines:
+                yield other_lines, "\n".join(data_lines) if data_lines else None
+                data_lines.clear()
+                other_lines.clear()
+            continue
+        if stripped.startswith(b"data:"):
+            val = stripped[5:]
+            if val.startswith(b" "):
+                val = val[1:]
+            try:
+                data_lines.append(val.decode("utf-8", errors="strict"))
+            except UnicodeDecodeError as e:
+                raise VisibleStreamViolation(f"invalid UTF-8 in SSE data line: {e}") from e
+        else:
+            other_lines.append(raw_line)
+    if data_lines or other_lines:
+        yield other_lines, "\n".join(data_lines) if data_lines else None
 
 
 def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTPServer:
@@ -164,8 +260,11 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            url = upstream_base + self.path
-            req = urllib.request.Request(url, method="GET")
+            route = _normalize_route(self.path)
+            if route not in _ALLOWED_GET_PATHS:
+                self._send_json(404, {"error": {"message": f"route not allowed: {self.path}"}})
+                return
+            req = urllib.request.Request(upstream_base + route, method="GET")
             if cfg.api_key:
                 req.add_header("Authorization", f"Bearer {cfg.api_key}")
             try:
@@ -184,6 +283,10 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                 self.wfile.write(err_data)
 
         def do_POST(self) -> None:
+            route = _normalize_route(self.path)
+            if route not in _ALLOWED_POST_PATHS:
+                self._send_json(404, {"error": {"message": f"route not allowed: {self.path}"}})
+                return
             length = int(self.headers.get("Content-Length", "0"))
             raw_in = self.rfile.read(length)
             try:
@@ -192,18 +295,15 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                 self._send_json(400, {"error": {"message": f"invalid JSON: {e}"}})
                 return
 
-            if self.path.startswith("/v1/chat/completions"):
-                try:
-                    plan, forwarded = prepare_request(body, cfg)
-                except ValueError as e:
-                    self._send_json(400, {"error": {"message": str(e)}}, {"X-Lang-Policy": "error/admission"})
-                    return
-            else:
-                plan, forwarded = RequestPolicyPlan("off", None, None, (), None, True, "passthrough", "off"), body
+            try:
+                plan, forwarded = prepare_request(body, cfg)
+            except ValueError as e:
+                self._send_json(400, {"error": {"message": str(e)}}, {"X-Lang-Policy": "error/admission"})
+                return
 
             stream = bool(forwarded.get("stream"))
             req = urllib.request.Request(
-                upstream_base + self.path,
+                upstream_base + route,
                 data=json.dumps(forwarded, ensure_ascii=False).encode("utf-8"),
                 method="POST",
                 headers={"Content-Type": "application/json"},
@@ -229,7 +329,7 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                     try:
                         parsed = json.loads(raw_out.decode("utf-8"))
                         validate_nonstream_response(parsed, plan)
-                    except VisibleStreamViolation as e:
+                    except (VisibleStreamViolation, UnicodeDecodeError, json.JSONDecodeError) as e:
                         self._send_json(502, {"error": {"message": f"VisibleStreamViolation: {e}"}}, {"X-Lang-Policy": plan.header_value})
                         return
                     self.send_response(resp.status)
@@ -240,15 +340,8 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                     self.wfile.write(raw_out)
                     return
 
-                # SSE streaming with typed VisibleStreamGuard holdback
-                guard = (
-                    VisibleStreamGuard(
-                        plan.profile,
-                        allowed_literals=plan.preserve_literals,
-                        literal_max_occurrences=tuple(32 for _ in plan.preserve_literals) if plan.preserve_literals else None,
-                    )
-                    if (plan.mode != "off" and plan.profile) else None
-                )
+                protected = (plan.mode != "off" and bool(plan.profile))
+                guards: dict[int, VisibleStreamGuard] = {}
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -256,50 +349,80 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                 self.send_header("X-Lang-Policy", plan.header_value)
                 self.end_headers()
 
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", errors="replace")
-                    if not line.startswith("data:"):
-                        self.wfile.write(raw_line)
-                        self.wfile.flush()
-                        continue
-                    payload_s = line[5:].strip()
-                    if payload_s == "[DONE]":
-                        if guard is not None:
-                            try:
-                                tail = guard.finish_typed_visible()
-                                if tail:
-                                    flush_ev = {"choices": [{"index": 0, "delta": {"content": tail}}]}
-                                    self.wfile.write(f"data: {json.dumps(flush_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
-                            except VisibleStreamViolation as e:
-                                err_ev = {"error": {"message": f"VisibleStreamViolation: {e}"}}
-                                self.wfile.write(f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                        break
-                    if guard is not None:
-                        try:
-                            ev = json.loads(payload_s)
-                            choices = ev.get("choices") or []
-                            mutated = False
-                            for ch in choices:
-                                delta = ch.get("delta")
-                                if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta["content"]:
-                                    released = guard.feed_typed_visible(delta["content"])
-                                    delta["content"] = released
-                                    mutated = True
-                            if mutated:
-                                self.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
-                                self.wfile.flush()
-                                continue
-                        except VisibleStreamViolation as e:
-                            err_ev = {"error": {"message": f"VisibleStreamViolation: {e}"}}
-                            self.wfile.write(f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                def emit_error(msg: str) -> None:
+                    err_ev = {"error": {"message": f"VisibleStreamViolation: {msg}"}}
+                    self.wfile.write(f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+
+                def flush_choice(cidx: int) -> None:
+                    g = guards.get(cidx)
+                    if g is None:
+                        return
+                    tail = g.finish_typed_visible()
+                    if tail:
+                        flush_ev = {"choices": [{"index": cidx, "delta": {"content": tail}}]}
+                        self.wfile.write(f"data: {json.dumps(flush_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+                saw_done = False
+                try:
+                    for other_lines, payload_s in _iter_sse_events(resp):
+                        if payload_s is None:
+                            for ol in other_lines:
+                                self.wfile.write(ol)
+                            self.wfile.write(b"\n")
+                            self.wfile.flush()
+                            continue
+                        if payload_s == "[DONE]":
+                            saw_done = True
+                            if protected:
+                                for cidx in sorted(guards):
+                                    flush_choice(cidx)
                             self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                             break
-                        except Exception:
-                            pass
-                    self.wfile.write(raw_line)
-                    self.wfile.flush()
+                        if not protected:
+                            for ol in other_lines:
+                                self.wfile.write(ol)
+                            self.wfile.write(f"data: {payload_s}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            continue
+                        try:
+                            ev = json.loads(payload_s)
+                        except json.JSONDecodeError as e:
+                            raise VisibleStreamViolation(f"malformed JSON in protected SSE event: {e}") from e
+                        if not isinstance(ev, dict):
+                            raise VisibleStreamViolation("protected SSE event is not a JSON object")
+                        choices = ev.get("choices")
+                        if choices is not None:
+                            if not isinstance(choices, list):
+                                raise VisibleStreamViolation("protected SSE choices is not a list")
+                            for ch in choices:
+                                if not isinstance(ch, dict):
+                                    raise VisibleStreamViolation("malformed choice in SSE event")
+                                cidx = int(ch.get("index", 0))
+                                delta = ch.get("delta")
+                                if delta is not None:
+                                    if not isinstance(delta, dict):
+                                        raise VisibleStreamViolation("malformed delta in SSE event")
+                                    if "content" in delta and delta["content"] is not None:
+                                        text = _extract_visible_text_strict(delta["content"])
+                                        g = guards.setdefault(cidx, _make_choice_guard(plan))
+                                        delta["content"] = g.feed_typed_visible(text) if text else ""
+                                if ch.get("finish_reason") is not None and cidx in guards:
+                                    tail = guards[cidx].finish_typed_visible()
+                                    if tail:
+                                        if not isinstance(delta, dict):
+                                            delta = {}
+                                            ch["delta"] = delta
+                                        delta["content"] = (delta.get("content") or "") + tail
+                        self.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    if protected and not saw_done:
+                        for cidx in sorted(guards):
+                            flush_choice(cidx)
+                        self.wfile.flush()
+                except VisibleStreamViolation as e:
+                    emit_error(str(e))
 
     return ThreadingHTTPServer((host, port), Handler)

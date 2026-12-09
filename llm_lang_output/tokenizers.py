@@ -91,6 +91,14 @@ def _detect_tool_pair(ctrl: dict[int, str], explicit_pair: tuple[str, str] | Non
     return None, None
 
 
+_ALLOWED_SP_SEQUENCES: frozenset[tuple[str, ...]] = frozenset((
+    ("Replace", "ByteFallback", "Fuse"),
+    ("Replace", "Fuse"),
+    ("ByteFallback", "Fuse", "Metaspace"),
+    ("Metaspace",),
+))
+
+
 def _qualify_hf_decoder(dec: dict[str, Any] | None, model_type: str) -> tuple[str, dict[str, Any]]:
     if model_type == "WordPiece":
         raise UnsupportedTokenizerError("WordPiece tokenizer is unsupported (context-dependent continuation cleanup)")
@@ -110,12 +118,12 @@ def _qualify_hf_decoder(dec: dict[str, Any] | None, model_type: str) -> tuple[st
 
     if dtype == "Sequence":
         steps = dec.get("decoders") or []
-        step_types = [s.get("type") for s in steps if isinstance(s, dict)]
-        # Recognize standard SentencePiece BPE/Unigram sequences:
-        # [Replace(▁->' '), ByteFallback, Fuse, Strip(' ', 1, 0)?] or [ByteFallback, Fuse, Metaspace]
-        if step_types == ["ByteLevel"]:
+        if not all(isinstance(s, dict) for s in steps):
+            raise UnsupportedTokenizerError("Malformed HF Sequence decoder steps")
+        step_types = tuple(str(s.get("type") or "") for s in steps)
+        if step_types == ("ByteLevel",):
             return "hf-bytelevel", {"type": "ByteLevel", "model_type": model_type}
-        if set(step_types) <= {"Replace", "ByteFallback", "Fuse", "Metaspace"} and ("Replace" in step_types or "Metaspace" in step_types):
+        if step_types in _ALLOWED_SP_SEQUENCES:
             repl = "▁"
             for s in steps:
                 if s.get("type") == "Replace":
@@ -130,15 +138,26 @@ def _qualify_hf_decoder(dec: dict[str, Any] | None, model_type: str) -> tuple[st
                 raise UnsupportedTokenizerError(f"Unsupported replacement char {repl!r}")
             return "hf-metaspace", {
                 "type": "Sequence",
-                "steps": step_types,
+                "steps": list(step_types),
                 "replacement": repl,
                 "byte_fallback": "ByteFallback" in step_types,
             }
         raise UnsupportedTokenizerError(
-            f"Unqualified HF Sequence decoder {step_types!r} (e.g. Strip/WordPiece edits earlier output)"
+            f"Unqualified HF Sequence decoder {list(step_types)!r} (unsupported stage order or context-dependent edit)"
         )
 
     raise UnsupportedTokenizerError(f"Unqualified HF decoder type: {dtype!r}")
+
+
+def _finalize_eos(eos_ids: set[int], types: np.ndarray, tokens: list[bytes], ctrl: dict[int, str], src_name: str) -> None:
+    if not eos_ids:
+        raise UnsupportedTokenizerError(f"No confirmed EOG/EOS token IDs found in {src_name} (pass explicit_eos_ids)")
+    for eid in eos_ids:
+        if not (0 <= eid < len(tokens)):
+            raise UnsupportedTokenizerError(f"EOS id {eid} out of range [0, {len(tokens)})")
+        if types[eid] not in (3, 4):
+            types[eid] = 3
+            ctrl.setdefault(eid, tokens[eid].decode("utf-8", errors="replace"))
 
 
 def load_hf_tokenizer(
@@ -150,9 +169,9 @@ def load_hf_tokenizer(
 ) -> QualifiedVocab:
     """Load and qualify a HuggingFace `tokenizer.json` into raw per-token bytes."""
     p = Path(tokenizer_json_path)
-    raw_bytes = p.read_bytes()
-    if len(raw_bytes) > MAX_HF_JSON_BYTES:
+    if p.stat().st_size > MAX_HF_JSON_BYTES:
         raise UnsupportedTokenizerError(f"tokenizer.json exceeds {MAX_HF_JSON_BYTES} bytes")
+    raw_bytes = p.read_bytes()
     src_sha = hashlib.sha256(raw_bytes).hexdigest()
     data = json.loads(raw_bytes.decode("utf-8"))
 
@@ -186,9 +205,11 @@ def load_hf_tokenizer(
     byte_fallback = bool(dec_cfg.get("byte_fallback", False))
     repl_char = str(dec_cfg.get("replacement", "▁"))
 
+    base_ids: set[int] = set()
     for tid, piece in base_entries:
-        if not (0 <= tid < vocab_size):
-            continue
+        if tid < 0 or tid >= vocab_size or tid in base_ids:
+            raise UnsupportedTokenizerError(f"Invalid or duplicate token id {tid} in model.vocab")
+        base_ids.add(tid)
         if byte_fallback and (m := _BYTE_FALLBACK_RE.match(piece)):
             tokens[tid] = bytes([int(m.group(1), 16)])
             types[tid] = 6  # BYTE
@@ -200,49 +221,46 @@ def load_hf_tokenizer(
             types[tid] = 1  # NORMAL
 
     # Classify added_tokens separately BEFORE finalizing EOG
+    special_ctrl: dict[int, str] = {}
     for a in added:
         if not isinstance(a, dict) or "id" not in a or "content" not in a:
             continue
         tid = int(a["id"])
         content = str(a["content"])
         if not (0 <= tid < vocab_size):
-            continue
+            raise UnsupportedTokenizerError(f"Invalid added_token id {tid}")
         if a.get("special", False):
             tokens[tid] = content.encode("utf-8")
             types[tid] = 3  # CONTROL
             ctrl[tid] = content
+            special_ctrl[tid] = content
         else:
             # Non-special added token: literal UTF-8 content, NOT GPT-2 byte-encoded!
             tokens[tid] = content.encode("utf-8")
             types[tid] = 1
-            ctrl[tid] = content  # Also record for tool tag discovery if non-special
+            ctrl[tid] = content  # Record for tool delimiter discovery only (not auto-EOS)
 
     eos_ids: set[int] = set(explicit_eos_ids or ())
+    eos_strs: set[str] = set()
     cfg_path = Path(tokenizer_config_path) if tokenizer_config_path else (p.parent / "tokenizer_config.json")
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         eos_val = cfg.get("eos_token")
-        eos_strs: set[str] = set()
         if isinstance(eos_val, str):
             eos_strs.add(eos_val)
         elif isinstance(eos_val, dict) and isinstance(eos_val.get("content"), str):
             eos_strs.add(eos_val["content"])
+    for tid, txt in special_ctrl.items():
+        if txt in eos_strs or txt in _DEFAULT_EOS_STRINGS:
+            eos_ids.add(tid)
+            types[tid] = 3
+    if not eos_ids and eos_strs:
+        # Fallback only for explicit eos_token string declared in tokenizer_config.json
         for tid, txt in ctrl.items():
-            if txt in eos_strs or txt in _DEFAULT_EOS_STRINGS:
+            if txt in eos_strs:
                 eos_ids.add(tid)
                 types[tid] = 3
-    else:
-        for tid, txt in ctrl.items():
-            if txt in _DEFAULT_EOS_STRINGS:
-                eos_ids.add(tid)
-                types[tid] = 3
-
-    if not eos_ids:
-        raise UnsupportedTokenizerError("No confirmed EOG/EOS token IDs found in HF tokenizer (pass explicit_eos_ids)")
-    for eid in eos_ids:
-        if types[eid] not in (3, 4):
-            types[eid] = 3
-            ctrl.setdefault(eid, tokens[eid].decode("utf-8", errors="replace"))
+    _finalize_eos(eos_ids, types, tokens, ctrl, "HF tokenizer")
 
     t_open, t_close = _detect_tool_pair(ctrl, tool_pair)
     # Remove non-special tokens from control_schema except detected tool delimiters / controls
@@ -294,14 +312,23 @@ def _read_gguf_str(f) -> str:
     return _read_exact(f, slen).decode("utf-8", errors="surrogateescape")
 
 
-def _skip_gguf_str(f) -> None:
+def _seek_bounded(f, n: int, fsize: int) -> None:
+    pos = f.tell()
+    if n < 0 or pos + n > fsize:
+        raise UnsupportedTokenizerError("Truncated GGUF metadata (skip exceeds EOF)")
+    f.seek(n, 1)
+
+
+def _skip_gguf_str(f, fsize: int) -> None:
     (slen,) = struct.unpack("<Q", _read_exact(f, 8))
     if slen > MAX_GGUF_STR_BYTES:
         raise UnsupportedTokenizerError(f"GGUF string length {slen} exceeds cap")
-    f.seek(slen, 1)
+    _seek_bounded(f, slen, fsize)
 
 
-def _read_gguf_val(f, vtype: int, keep: bool) -> Any:
+def _read_gguf_val(f, vtype: int, keep: bool, fsize: int, depth: int = 0) -> Any:
+    if depth > 4:
+        raise UnsupportedTokenizerError("GGUF nested array depth exceeds cap")
     if vtype in _GGUF_TYPE_SCALAR:
         fmt, sz = _GGUF_TYPE_SCALAR[vtype]
         raw = _read_exact(f, sz)
@@ -309,7 +336,7 @@ def _read_gguf_val(f, vtype: int, keep: bool) -> Any:
     if vtype == 8:  # STRING
         if keep:
             return _read_gguf_str(f)
-        _skip_gguf_str(f)
+        _skip_gguf_str(f, fsize)
         return None
     if vtype == 9:  # ARRAY
         elem_type, arr_len = struct.unpack("<IQ", _read_exact(f, 12))
@@ -319,28 +346,28 @@ def _read_gguf_val(f, vtype: int, keep: bool) -> Any:
             fmt, sz = _GGUF_TYPE_SCALAR[elem_type]
             total = arr_len * sz
             if not keep:
-                f.seek(total, 1)
+                _seek_bounded(f, total, fsize)
                 return None
             raw = _read_exact(f, total)
             return list(struct.unpack(f"<{arr_len}{fmt[1]}", raw))
         if elem_type == 8:
             if not keep:
                 for _ in range(arr_len):
-                    _skip_gguf_str(f)
+                    _skip_gguf_str(f, fsize)
                 return None
             return [_read_gguf_str(f) for _ in range(arr_len)]
-        # Nested array
         if not keep:
             for _ in range(arr_len):
-                _read_gguf_val(f, elem_type, False)
+                _read_gguf_val(f, elem_type, False, fsize, depth + 1)
             return None
-        return [_read_gguf_val(f, elem_type, True) for _ in range(arr_len)]
+        return [_read_gguf_val(f, elem_type, True, fsize, depth + 1) for _ in range(arr_len)]
     raise UnsupportedTokenizerError(f"Unknown GGUF value type: {vtype}")
 
 
 def read_gguf_tokenizer_metadata(gguf_path: Path | str) -> tuple[dict[str, Any], str]:
     """Read only tokenizer KV metadata from a GGUF v2/v3 file (zero tensor I/O, strictly bounded)."""
     p = Path(gguf_path)
+    fsize = p.stat().st_size
     meta: dict[str, Any] = {}
     h = hashlib.sha256()
     with p.open("rb") as f:
@@ -358,7 +385,7 @@ def read_gguf_tokenizer_metadata(gguf_path: Path | str) -> tuple[dict[str, Any],
             key = _read_gguf_str(f)
             (vtype,) = struct.unpack("<I", _read_exact(f, 4))
             keep = key in _GGUF_WANTED_KEYS
-            val = _read_gguf_val(f, vtype, keep)
+            val = _read_gguf_val(f, vtype, keep, fsize)
             if keep:
                 meta[key] = val
     h.update(json.dumps({k: v for k, v in meta.items() if k != "tokenizer.ggml.tokens"}, sort_keys=True, default=str).encode())
@@ -390,10 +417,14 @@ def load_gguf_tokenizer(
 
     vocab_size = len(raw_tokens)
     raw_types = meta.get("tokenizer.ggml.token_type")
-    if isinstance(raw_types, list) and len(raw_types) == vocab_size:
+    if raw_types is None:
+        types = np.ones(vocab_size, dtype=np.uint8)
+    elif isinstance(raw_types, list) and len(raw_types) == vocab_size:
         types = np.asarray(raw_types, dtype=np.uint8).copy()
     else:
-        types = np.ones(vocab_size, dtype=np.uint8)
+        raise UnsupportedTokenizerError(
+            f"GGUF tokenizer.ggml.token_type length mismatch (expected {vocab_size})"
+        )
 
     tokens: list[bytes] = [b""] * vocab_size
     ctrl: dict[int, str] = {}
@@ -426,12 +457,7 @@ def load_gguf_tokenizer(
     for tid, txt in ctrl.items():
         if txt in _DEFAULT_EOS_STRINGS:
             eos_ids.add(tid)
-    if not eos_ids:
-        raise UnsupportedTokenizerError("No confirmed EOG/EOS token IDs in GGUF metadata")
-    for eid in eos_ids:
-        if types[eid] not in (3, 4):
-            types[eid] = 3
-            ctrl.setdefault(eid, raw_tokens[eid])
+    _finalize_eos(eos_ids, types, tokens, ctrl, "GGUF metadata")
 
     t_open, t_close = _detect_tool_pair(ctrl, tool_pair)
     dec_cfg = {
