@@ -1,0 +1,31 @@
+# Python & test artifacts
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.dll
+*.exe
+*.obj
+*.exp
+*.lib
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+dist/
+build/
+
+# Compiled binary policy tables & release archives
+*.q4lp
+*.tar.gz
+*.zip
+
+# Local environments & secrets
+.env
+*.env
+.venv/
+venv/
+
+# Internal local scratch / private design notes
+QWEN4_LANGUAGE_POLICY_DESIGN.md
+tmp_*.sh
+tmp_*.py

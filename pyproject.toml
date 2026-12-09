@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-lang-output"
+version = "0.1.0"
+description = "Multi-engine zero-cross-script-leak output policy (UCD 17.0 byte DFA, Margin-Aware MTHR, CH_TOOL, Script Lattice) for llama.cpp, vLLM V1, SGLang, and Strata"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+proxy = ["aiohttp>=3.9"]
+vllm = ["torch>=2.3"]
+sglang = ["torch>=2.3"]
+dev = ["pytest>=8.0", "hypothesis>=6.100", "torch>=2.3"]
+
+[project.scripts]
+llm-lang-output = "llm_lang_output.cli:main"
+
+[project.entry-points."vllm.logits_processors"]
+llm_lang_output = "llm_lang_output.adapters.vllm.processor:LangPolicyLogitsProcessor"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["llm_lang_output*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

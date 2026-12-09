@@ -1,0 +1,10 @@
+llm-lang-output
+Copyright 2026 Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+Third-party notices:
+- Unicode Character Database 17.0.0 (`assets/ucd17/`): Unicode License v3 (https://www.unicode.org/license.txt).
+- Byte-level DFA, MTHR, and CH_TOOL design originated in qwen4-35B-lang-output (Apache-2.0).
+- llama.cpp sampler adapter targets the `llama_sampler_i` interface (MIT License, ggml-org/llama.cpp).
+- vLLM V1 and SGLang adapters target their respective public plugin interfaces (Apache-2.0).

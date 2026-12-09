@@ -1,0 +1,203 @@
+"""C++20 unit test harness compiling and verifying llama_sampler_lang_policy.cpp against mock llama.h."""
+from __future__ import annotations
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import pytest
+
+from llm_lang_output import VocabPack, compile_profile_bundle
+from llm_lang_output.tokenizers import QualifiedVocab
+
+MOCK_LLAMA_H = r"""#pragma once
+#include <cstddef>
+#include <cstdint>
+
+typedef int32_t llama_token;
+struct llama_vocab { int32_t n_tokens; };
+struct llama_token_data { llama_token id; float logit; float p; };
+struct llama_token_data_array { llama_token_data * data; size_t size; int64_t selected; bool sorted; };
+typedef void * llama_sampler_context_t;
+struct llama_sampler;
+struct ggml_context;
+struct ggml_cgraph;
+struct ggml_tensor;
+struct llama_sampler_data;
+typedef void * ggml_backend_buffer_type_t;
+
+struct llama_sampler_i {
+    const char *           (*name)(const struct llama_sampler * smpl);
+    void                   (*accept)(struct llama_sampler * smpl, llama_token token);
+    void                   (*apply)(struct llama_sampler * smpl, llama_token_data_array * cur_p);
+    void                   (*reset)(struct llama_sampler * smpl);
+    struct llama_sampler * (*clone)(const struct llama_sampler * smpl);
+    void                   (*free)(struct llama_sampler * smpl);
+    bool (*backend_init)(struct llama_sampler * smpl, ggml_backend_buffer_type_t buft);
+    void (*backend_accept)(struct llama_sampler * smpl, struct ggml_context * ctx,
+                           struct ggml_cgraph * gf, struct ggml_tensor * selected_token);
+    void (*backend_apply)(struct llama_sampler * smpl, struct ggml_context * ctx,
+                          struct ggml_cgraph * gf, struct llama_sampler_data * data);
+    void (*backend_set_input)(struct llama_sampler * smpl);
+};
+
+struct llama_sampler {
+    struct llama_sampler_i * iface;
+    llama_sampler_context_t ctx;
+};
+
+inline int32_t llama_vocab_n_tokens(const struct llama_vocab * v) { return v ? v->n_tokens : 0; }
+inline struct llama_sampler * llama_sampler_init(struct llama_sampler_i * iface, llama_sampler_context_t ctx) {
+    return new llama_sampler{iface, ctx};
+}
+inline void llama_sampler_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) { smpl->iface->apply(smpl, cur_p); }
+inline void llama_sampler_accept(struct llama_sampler * smpl, llama_token token) { smpl->iface->accept(smpl, token); }
+inline void llama_sampler_reset(struct llama_sampler * smpl) { smpl->iface->reset(smpl); }
+inline struct llama_sampler * llama_sampler_clone(const struct llama_sampler * smpl) { return smpl->iface->clone(smpl); }
+inline void llama_sampler_free(struct llama_sampler * smpl) { smpl->iface->free(smpl); delete smpl; }
+"""
+
+HARNESS_CPP = r"""
+#include "llama.h"
+#include "llama_sampler_lang_policy.h"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    llama_vocab vocab{12};
+    llama_lang_policy_params params;
+    params.table_dir = argv[1];
+    params.profile = "ko";
+    params.max_tokens = 5;
+    params.mthr_delta = 2.0f;
+    params.mthr_margin = 0.5f;
+    params.tool_open_id = 1;
+    params.tool_close_id = 2;
+
+    llama_sampler * smpl = llama_sampler_init_lang_policy(&vocab, params);
+    assert(smpl != nullptr);
+
+    // 1. Permuted candidate array + MTHR rescue (Han 8 at 12.0 beats Latin 3 at 4.2 -> Hangul 4 boosted 3.5 -> 5.5)
+    std::vector<llama_token_data> cand;
+    for (int i = 11; i >= 0; --i) cand.push_back({i, -5.0f, 0.0f});
+    for (auto & d : cand) {
+        if (d.id == 8) d.logit = 12.0f;
+        if (d.id == 3) d.logit = 4.2f;
+        if (d.id == 4) d.logit = 3.5f;
+    }
+    llama_token_data_array arr{cand.data(), cand.size(), -1, true};
+    llama_sampler_apply(smpl, &arr);
+    assert(llama_sampler_lang_policy_last_status(smpl) == 0);
+    assert(arr.sorted == false);
+    for (const auto & d : cand) {
+        if (d.id == 8) assert(std::isinf(d.logit) && d.logit < 0);
+        if (d.id == 4) assert(std::fabs(d.logit - 5.5f) < 1e-5f);
+        if (d.id == 3) assert(std::fabs(d.logit - 4.2f) < 1e-5f);
+    }
+
+    // 2. Clone isolates mutable state; enter CH_TOOL (1) on original
+    llama_sampler * cl = llama_sampler_clone(smpl);
+    llama_sampler_accept(smpl, 1);  // rem: 4, CHAN_TOOL
+    assert(llama_sampler_lang_policy_last_status(smpl) == 0);
+
+    // Inside CH_TOOL: Japanese Han (9) allowed, EOS (0) and nested open (1) blocked
+    for (auto & d : cand) d.logit = 0.0f;
+    arr.sorted = true;
+    llama_sampler_apply(smpl, &arr);
+    assert(llama_sampler_lang_policy_last_status(smpl) == 0);
+    for (const auto & d : cand) {
+        if (d.id == 9) assert(std::isfinite(d.logit));
+        if (d.id == 0 || d.id == 1) assert(std::isinf(d.logit) && d.logit < 0);
+    }
+
+    // Budget boundary in CH_TOOL: force </tool_call> (2) when rem_after == 0
+    llama_sampler_accept(smpl, 9); // rem: 3
+    llama_sampler_accept(smpl, 9); // rem: 2
+    llama_sampler_accept(smpl, 9); // rem: 1
+    for (auto & d : cand) d.logit = 0.0f;
+    llama_sampler_apply(smpl, &arr);
+    assert(llama_sampler_lang_policy_last_status(smpl) == 0);
+    for (const auto & d : cand) {
+        if (d.id == 2) assert(std::isfinite(d.logit));
+        else assert(std::isinf(d.logit) && d.logit < 0);
+    }
+    llama_sampler_accept(smpl, 2); // rem: 0, back to CHAN_VIS
+    assert(llama_sampler_lang_policy_last_status(smpl) == 0);
+
+    // Clone is still at CHAN_VIS rem=5 -> Han (9) blocked, reset restores clean state
+    for (auto & d : cand) d.logit = 0.0f;
+    llama_sampler_apply(cl, &arr);
+    assert(llama_sampler_lang_policy_last_status(cl) == 0);
+    for (const auto & d : cand) {
+        if (d.id == 9) assert(std::isinf(d.logit) && d.logit < 0);
+    }
+    // Empty support check (all -inf -> STATUS_EMPTY_SUPPORT = 1)
+    for (auto & d : cand) d.logit = -std::numeric_limits<float>::infinity();
+    llama_sampler_apply(cl, &arr);
+    assert(llama_sampler_lang_policy_last_status(cl) == 1);
+
+    llama_sampler_reset(cl);
+    assert(llama_sampler_lang_policy_last_status(cl) == 0);
+
+    auto st = llama_sampler_lang_policy_get_stats(smpl);
+    assert(st.forbid_top1_blocked == 1 && st.mthr_triggered == 1 && st.tool_steps == 2);
+
+    llama_sampler_free(cl);
+    llama_sampler_free(smpl);
+    std::printf("PASS: cpp_llama_sampler_harness\n");
+    return 0;
+}
+"""
+
+
+def test_cpp_llama_sampler_interface_harness(tmp_path: Path):
+    toks = [
+        b"<|im_end|>", b"<tool_call>", b"</tool_call>", b"total",
+        "누적".encode("utf-8"), b"\xed\x99", b"\xe4\xb8", b"\x89",
+        "累计".encode("utf-8"), "故郷".encode("utf-8"), "привет".encode("utf-8"), "مرحبا".encode("utf-8"),
+    ]
+    vp = VocabPack.from_raw(toks, [3, 3, 3] + [1] * 9, [0], {0: "<|im_end|>", 1: "<tool_call>", 2: "</tool_call>"})
+    qv = QualifiedVocab(vp, "synthetic", "hf-bytelevel", {"type": "ByteLevel"}, 1, 2, "0" * 64)
+    tables_dir = tmp_path / "tables"
+    compile_profile_bundle(qv, tables_dir, ("ko",))
+
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "llama.h").write_text(MOCK_LLAMA_H, encoding="utf-8")
+    harness_cpp = build_dir / "harness.cpp"
+    harness_cpp.write_text(HARNESS_CPP, encoding="utf-8")
+
+    root = Path(__file__).resolve().parent.parent
+    native_dir = root / "native"
+    adapter_dir = root / "llm_lang_output" / "adapters" / "llama_cpp"
+    sampler_cpp = adapter_dir / "llama_sampler_lang_policy.cpp"
+    exe = build_dir / ("harness.exe" if sys.platform == "win32" else "harness")
+
+    if sys.platform == "win32":
+        vcvars = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat")
+        if not vcvars.exists():
+            pytest.skip("MSVC BuildTools not found")
+        bat = build_dir / "compile.bat"
+        bat.write_text(
+            f'@echo off\r\ncall "{vcvars}" >nul\r\n'
+            f'cl /nologo /std:c++20 /O2 /EHsc /I"{build_dir}" /I"{native_dir}" /I"{adapter_dir}" '
+            f'/Fe:"{exe}" "{harness_cpp}" "{sampler_cpp}"\r\n',
+            encoding="utf-8",
+        )
+        r = subprocess.run(["cmd", "/c", str(bat)], capture_output=True, text=True, cwd=str(build_dir))
+    else:
+        cxx = shutil.which("g++") or shutil.which("clang++")
+        if not cxx:
+            pytest.skip("No C++20 compiler found")
+        r = subprocess.run(
+            [cxx, "-std=c++20", "-O2", f"-I{build_dir}", f"-I{native_dir}", f"-I{adapter_dir}",
+             str(harness_cpp), str(sampler_cpp), "-o", str(exe)],
+            capture_output=True, text=True,
+        )
+    assert r.returncode == 0, f"Compile failed:\n{r.stdout}\n{r.stderr}"
+    run = subprocess.run([str(exe), str(tables_dir)], capture_output=True, text=True)
+    assert run.returncode == 0, f"Harness failed:\n{run.stdout}\n{run.stderr}"
+    assert "PASS: cpp_llama_sampler_harness" in run.stdout
