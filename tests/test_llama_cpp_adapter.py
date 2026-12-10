@@ -67,7 +67,7 @@ HARNESS_CPP = r"""
 #include <vector>
 
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    if (argc < 2 || argc > 3) return 2;
     // Exhaustive ctz64 property (historical C++17 portability fix 1cb69cd)
     for (uint32_t bit = 0; bit < 64u; ++bit) {
         uint64_t x = 1ULL << bit;
@@ -163,6 +163,21 @@ int main(int argc, char** argv) {
 
     llama_sampler_free(cl);
     llama_sampler_free(smpl);
+
+    // 3. Tampered manifest SHA-256 directory (argv[2]) MUST fail closed!
+    if (argc == 3) {
+        bool caught = false;
+        try {
+            llama_lang_policy_params bad_p = params;
+            bad_p.table_dir = argv[2];
+            llama_sampler * bad_s = llama_sampler_init_lang_policy(&vocab, bad_p);
+            if (bad_s) llama_sampler_free(bad_s);
+        } catch (const std::exception &) {
+            caught = true;
+        }
+        assert(caught);
+    }
+
     std::printf("PASS: cpp_llama_sampler_harness\n");
     return 0;
 }
@@ -215,6 +230,15 @@ def test_cpp_llama_sampler_interface_harness(tmp_path: Path, cxx_std: str):
             capture_output=True, text=True,
         )
     assert r.returncode == 0, f"Compile failed:\n{r.stdout}\n{r.stderr}"
-    run = subprocess.run([str(exe), str(tables_dir)], capture_output=True, text=True)
+    # Build a tampered directory where ko.q4lp is valid Q4LP v4 but manifest.json has a mismatched SHA-256!
+    import json as _json
+    bad_dir = tmp_path / f"bad_tables_{cxx_std}"
+    shutil.copytree(tables_dir, bad_dir)
+    md = _json.loads((tables_dir / "manifest.json").read_text(encoding="utf-8"))
+    orig_sha = md["tables"]["ko"]["q4lp_sha256"]
+    md["tables"]["ko"]["q4lp_sha256"] = ("0" if orig_sha[0] != "0" else "1") + orig_sha[1:]
+    (bad_dir / "manifest.json").write_text(_json.dumps(md, indent=2), encoding="utf-8")
+
+    run = subprocess.run([str(exe), str(tables_dir), str(bad_dir)], capture_output=True, text=True)
     assert run.returncode == 0, f"Harness failed:\n{run.stdout}\n{run.stderr}"
     assert "PASS: cpp_llama_sampler_harness" in run.stdout

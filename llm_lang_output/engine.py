@@ -23,16 +23,26 @@ CHAN_VIS, CHAN_TOOL = 0, 1
 NO_TOOL_TOKEN = 0xFFFFFFFF
 
 _EXT = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
-_DLL_PATH = Path(__file__).resolve().parent.parent / "native" / f"lang_policy{_EXT}"
+_PKG_DLL_PATH = Path(__file__).resolve().parent / f"lang_policy{_EXT}"
+_REPO_DLL_PATH = Path(__file__).resolve().parent.parent / "native" / f"lang_policy{_EXT}"
 _LIB: C.CDLL | None = None
+
+
+def _resolve_native_lib_path() -> Path:
+    if _PKG_DLL_PATH.exists():
+        return _PKG_DLL_PATH
+    if _REPO_DLL_PATH.exists():
+        return _REPO_DLL_PATH
+    raise FileNotFoundError(
+        f"Native library not found at {_PKG_DLL_PATH} or {_REPO_DLL_PATH}. "
+        "Run `pip install .` or compile native/lang_policy_capi.cpp."
+    )
 
 
 def _get_lib() -> C.CDLL:
     global _LIB
     if _LIB is None:
-        if not _DLL_PATH.exists():
-            raise FileNotFoundError(f"Native library not found at {_DLL_PATH}. Build native/lang_policy_capi.cpp first.")
-        lib = C.CDLL(str(_DLL_PATH))
+        lib = C.CDLL(str(_resolve_native_lib_path()))
         u8p, u16p, u32p, u64p, i32p, i64p, f32p = (
             C.POINTER(t) for t in (C.c_uint8, C.c_uint16, C.c_uint32, C.c_uint64, C.c_int32, C.c_int64, C.c_float)
         )

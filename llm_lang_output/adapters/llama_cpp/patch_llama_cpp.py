@@ -152,8 +152,9 @@ _PATCH_SPECS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
 def patch_llama_cpp_checkout(llama_dir: Path | str) -> list[str]:
     """Atomically preflight and apply fail-closed llm-lang-output patch to a llama.cpp source tree."""
     root = Path(llama_dir).resolve()
-    repo_root = Path(__file__).resolve().parent.parent.parent.parent
-    native_dir = repo_root / "native"
+    pkg_root = Path(__file__).resolve().parent.parent.parent
+    repo_root = pkg_root.parent
+    native_dir = (repo_root / "native") if (repo_root / "native" / "lang_policy_dfa.hpp").exists() else (pkg_root / "_native_src")
     adapter_dir = Path(__file__).resolve().parent
     common_dir = root / "common"
 

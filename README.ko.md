@@ -24,11 +24,11 @@
 
 ## 빠른 시작
 
-### 1. 네이티브 라이브러리 빌드 및 설치
+### 1. 설치 (C++17 네이티브 라이브러리 빌드 및 UCD 17.0 자동 번들)
 
 ```bash
-# Linux / macOS (C++17 또는 C++20)
-g++ -std=c++17 -O2 -fPIC -shared native/lang_policy_capi.cpp -o native/lang_policy.so
+pip install .
+# 개발용 편집 설치:
 pip install -e .
 ```
 

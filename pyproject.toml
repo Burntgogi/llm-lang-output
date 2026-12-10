@@ -23,9 +23,15 @@ llm-lang-output = "llm_lang_output.cli:main"
 [project.entry-points."vllm.logits_processors"]
 llm_lang_output = "llm_lang_output.adapters.vllm.processor:LangPolicyLogitsProcessor"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["llm_lang_output*"]
+
+[tool.setuptools.package-data]
+"llm_lang_output.adapters.llama_cpp" = ["*.h", "*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

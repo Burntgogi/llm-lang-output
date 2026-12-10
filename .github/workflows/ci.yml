@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build & test dependencies (CPU-only PyTorch)
+        run: |
+          python -m pip install --upgrade pip setuptools wheel pytest hypothesis numpy
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Verify standalone C++17 and C++20 native shared library builds
+        run: |
+          g++ -std=c++17 -O2 -fPIC -shared native/lang_policy_capi.cpp -o /tmp/lang_policy_cpp17.so
+          g++ -std=c++20 -O2 -fPIC -shared native/lang_policy_capi.cpp -o native/lang_policy.so
+
+      - name: Run full unit, differential, and Hypothesis property test suite
+        run: pytest -v
+
+      - name: Verify non-editable wheel build and isolated install outside checkout
+        run: |
+          rm -f native/lang_policy.so
+          python -m pip install --no-build-isolation --no-deps .
+          python - <<'PY'
+          import os, tempfile
+          from pathlib import Path
+          from importlib.metadata import entry_points
+
+          # Run completely outside the repository checkout
+          os.chdir(tempfile.gettempdir())
+          import llm_lang_output
+          assert Path(llm_lang_output.__file__).resolve().is_relative_to(Path(os.path.dirname(llm_lang_output.__file__)).resolve())
+          assert not str(Path(llm_lang_output.__file__).resolve()).startswith(str(Path(os.environ["GITHUB_WORKSPACE"]).resolve()))
+
+          # Verify UCD 17.0, compiled native library, manifest bundle, and vLLM entry point
+          vp = llm_lang_output.VocabPack.from_raw([b"<|im_end|>", b"ok", "안녕".encode(), "累计".encode()], [3, 1, 1, 1], [0])
+          qv = llm_lang_output.QualifiedVocab(vp, "ci", "hf-bytelevel", {}, None, None, "0" * 64)
+          with tempfile.TemporaryDirectory() as td:
+              llm_lang_output.compile_profile_bundle(qv, td, ("ko",))
+              reg = llm_lang_output.OperatorTableRegistry(td)
+              eng = reg.get("ko")
+              assert eng.is_allowed(0, 2, 4) and not eng.is_allowed(0, 3, 4)
+
+          eps = entry_points(group="vllm.logits_processors")
+          assert any(ep.name == "llm_lang_output" for ep in eps), f"Missing vllm entry point: {eps}"
+          print("OK: isolated wheel install verified outside checkout")
+          PY

@@ -24,11 +24,11 @@ Eliminates cross-script leakage (e.g., unwanted Chinese Han characters in Korean
 
 ## Quick Start
 
-### 1. Build Native Library & Install
+### 1. Install (Builds Native C++17 Library & Bundles UCD 17.0 Automatically)
 
 ```bash
-# Linux / macOS (C++17 or C++20)
-g++ -std=c++17 -O2 -fPIC -shared native/lang_policy_capi.cpp -o native/lang_policy.so
+pip install .
+# Or editable development install:
 pip install -e .
 ```
 

@@ -12,7 +12,9 @@ import numpy as np
 
 UCD_VERSION = "UCD-17.0.0"
 PINNED_UCD17_SHA256 = "8b8c633595741bfa859cf4ac655d26c4ddbe15c44b2d144cd77362cb9b1515fc"
-DEFAULT_UCD_DIR = Path(__file__).resolve().parent.parent / "assets" / "ucd17"
+_PKG_UCD_DIR = Path(__file__).resolve().parent / "_assets" / "ucd17"
+_REPO_UCD_DIR = Path(__file__).resolve().parent.parent / "assets" / "ucd17"
+DEFAULT_UCD_DIR = _REPO_UCD_DIR if _REPO_UCD_DIR.is_dir() else _PKG_UCD_DIR
 
 _CJK_STRUCTURAL = ((0x2FF0, 0x2FFF), (0x31C0, 0x31EF))
 # Curated single technical/science symbols only (Design §5/§11: μm, Ω, π, Δ, Σ) — NOT full Greek prose!
