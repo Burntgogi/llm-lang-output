@@ -32,7 +32,7 @@ jobs:
           g++ -std=c++20 -O2 -fPIC -shared native/lang_policy_capi.cpp -o native/lang_policy.so
 
       - name: Run full unit, differential, and Hypothesis property test suite
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Verify non-editable wheel build and isolated install outside checkout
         run: |
