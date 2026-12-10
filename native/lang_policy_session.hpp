@@ -269,7 +269,10 @@ public:
             if (tok == cfg_.think_tokens.close_id) return false;
         }
         if (pol_->is_allowed(dfa_state_, tok, rem_after)) return true;
-        return (dfa_state_ < pol_->dfa.num_roots) && is_extra_allowed(tok);
+        if ((dfa_state_ < pol_->dfa.num_roots) && is_extra_allowed(tok)) {
+            return is_visible_text_token(tok) || (rem_after >= eff_vis_reserve());
+        }
+        return false;
     }
 
     // Populate mask_buf_ so bit `t` is mathematically identical to is_token_allowed(t, rem_after).
@@ -324,10 +327,14 @@ public:
         }
         pol_->fill_valid_bitset(dfa_state_, rem_after, out);
         const bool at_root = dfa_state_ < pol_->dfa.num_roots;
+        const uint32_t vis_res = eff_vis_reserve();
         if (at_root) {
-            for (uint32_t tid : cfg_.extra_allow) out[tid >> 6] |= 1ULL << (tid & 63u);
+            for (uint32_t tid : cfg_.extra_allow) {
+                if (is_visible_text_token(tid) || rem_after >= vis_res)
+                    out[tid >> 6] |= 1ULL << (tid & 63u);
+            }
         }
-        if (eff_vis_reserve() > 0u) {
+        if (vis_res > 0u) {
             for (uint32_t eid : pol_->eos_ids) out[eid >> 6] &= ~(1ULL << (eid & 63u));
         }
         if (cfg_.tool_tokens.enabled) {
