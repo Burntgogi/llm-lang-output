@@ -217,8 +217,20 @@ class SGLangLangPolicyProcessor(_SglangBase):
                     raise RuntimeError(f"llm-lang-output SGLang row {i}: {exc}") from exc
                 continue
 
-            raw_max = param["lang_policy_max_tokens"] if "lang_policy_max_tokens" in param else None
-            max_toks = parse_max_tokens(raw_max, fallback=4096)
+            raw_policy_max = param.get("lang_policy_max_tokens")
+            sp_obj = getattr(req_obj, "sampling_params", None) if req_obj is not None else None
+            raw_engine_max = (
+                getattr(sp_obj, "max_new_tokens", None)
+                if sp_obj is not None else None
+            )
+            if raw_engine_max is None and req_obj is not None:
+                raw_engine_max = getattr(req_obj, "max_new_tokens", None)
+            if raw_policy_max is not None and raw_engine_max is not None:
+                max_toks = min(parse_max_tokens(raw_policy_max), parse_max_tokens(raw_engine_max))
+            elif raw_engine_max is not None:
+                max_toks = parse_max_tokens(raw_engine_max)
+            else:
+                max_toks = parse_max_tokens(raw_policy_max, fallback=4096)
             prompt_ids = (
                 getattr(req_obj, "origin_input_ids", None)
                 or getattr(req_obj, "fill_ids", None)

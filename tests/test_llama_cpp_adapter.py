@@ -164,6 +164,46 @@ int main(int argc, char** argv) {
     llama_sampler_free(cl);
     llama_sampler_free(smpl);
 
+    // 2b. Engine-side prompt observation for <think> prefill (start_in_think=false -> observe_prompt(<think>) enters CHAN_THINK!)
+    {
+        llama_lang_policy_params tp = params;
+        tp.tool_open_id = 0xFFFFFFFFu;
+        tp.tool_close_id = 0xFFFFFFFFu;
+        tp.think_open_id = 1;
+        tp.think_close_id = 2;
+        tp.start_in_think = false;
+        tp.think_min_vis_reserve = 1;
+        llama_sampler * ts = llama_sampler_init_lang_policy(&vocab, tp);
+        assert(ts != nullptr);
+        llama_sampler_lang_policy_observe_prompt(ts, 3);
+        llama_sampler_lang_policy_observe_prompt(ts, 1);  // unclosed <think> in rendered prompt
+        for (auto & d : cand) d.logit = -5.0f;
+        for (auto & d : cand) {
+            if (d.id == 8) d.logit = 12.0f;  // Han allowed in THINK without MTHR
+            if (d.id == 4) d.logit = 3.5f;
+        }
+        llama_sampler_apply(ts, &arr);
+        assert(llama_sampler_lang_policy_last_status(ts) == 0);
+        for (const auto & d : cand) {
+            if (d.id == 8) assert(std::fabs(d.logit - 12.0f) < 1e-5f);
+            if (d.id == 4) assert(std::fabs(d.logit - 3.5f) < 1e-5f);
+        }
+        // Observing </think> in prompt returns initial channel to CHAN_VIS!
+        llama_sampler_lang_policy_observe_prompt(ts, 2);
+        for (auto & d : cand) d.logit = -5.0f;
+        for (auto & d : cand) {
+            if (d.id == 8) d.logit = 12.0f;
+            if (d.id == 4) d.logit = 3.5f;
+        }
+        llama_sampler_apply(ts, &arr);
+        assert(llama_sampler_lang_policy_last_status(ts) == 0);
+        for (const auto & d : cand) {
+            if (d.id == 8) assert(std::isinf(d.logit) && d.logit < 0);
+            if (d.id == 4) assert(std::fabs(d.logit - 5.5f) < 1e-5f);
+        }
+        llama_sampler_free(ts);
+    }
+
     // 3. Tampered manifest SHA-256 directory (argv[2]) MUST fail closed!
     if (argc == 3) {
         bool caught = false;

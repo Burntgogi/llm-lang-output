@@ -171,6 +171,26 @@ public:
 
     void set_remaining(uint32_t rem) noexcept { remaining_ = rem; }
 
+    // Engine-side prompt observation (e.g. llama.cpp common_sampler_accept with is_generated=false):
+    // tracks unclosed <think> in rendered prompt without consuming generation budget.
+    void observe_prompt_token(uint32_t tok) noexcept {
+        if (!cfg_.think_tokens.enabled || tok >= pol_->vocab_size) return;
+        if (tok == cfg_.think_tokens.open_id) {
+            channel_ = CHAN_THINK;
+            dfa_state_ = 0;
+            think_utf8_state_ = UTF8_ST_ROOT;
+        } else if (tok == cfg_.think_tokens.close_id) {
+            channel_ = CHAN_VIS;
+            dfa_state_ = 0;
+            think_utf8_state_ = UTF8_ST_ROOT;
+        }
+    }
+
+    inline bool is_visible_text_token(uint32_t tok) const noexcept {
+        const uint8_t tt = pol_->tok_types[tok];
+        return (tt == 1 || tt == 6) && (pol_->tok_offsets[tok + 1] > pol_->tok_offsets[tok]);
+    }
+
     inline bool is_extra_allowed(uint32_t tok) const noexcept {
         return std::binary_search(cfg_.extra_allow.begin(), cfg_.extra_allow.end(), tok);
     }
@@ -223,6 +243,7 @@ public:
             if (tt == 1 || tt == 6) {
                 const uint32_t b0 = pol_->tok_offsets[tok];
                 const uint32_t b1 = pol_->tok_offsets[tok + 1];
+                if (b1 <= b0) return false;
                 const uint8_t ns = utf8_step_bytes(think_utf8_state_, pol_->tok_bytes.data() + b0, size_t(b1 - b0));
                 if (ns >= 8u) return false;
                 const uint16_t ucost = min_utf8_close_tokens_[ns];
@@ -596,14 +617,16 @@ public:
             return (last_status_ = STATUS_OK);
         }
         if (dfa_state_ < pol_->dfa.num_roots && is_extra_allowed(tok) && !pol_->is_allowed(dfa_state_, tok, rem_after)) {
-            dfa_state_ = 0; vis_emitted_ = true; remaining_ = rem_after;
+            dfa_state_ = 0;
+            if (is_visible_text_token(tok)) vis_emitted_ = true;
+            remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
         }
         uint16_t nxt = pol_->advance_token(dfa_state_, tok);
         if (nxt == INVALID_STATE || pol_->closing_distance[nxt] > rem_after)
             return (last_status_ = STATUS_REJECTED_COMMIT);
         dfa_state_ = nxt;
-        vis_emitted_ = true;
+        if (is_visible_text_token(tok)) vis_emitted_ = true;
         remaining_ = rem_after;
         return (last_status_ = STATUS_OK);
     }
@@ -669,10 +692,9 @@ private:
                 const uint32_t b0 = pol_->tok_offsets[t];
                 const uint32_t b1 = pol_->tok_offsets[t + 1];
                 const size_t blen = size_t(b1 - b0);
-                if (blen > 0) {
-                    const uint8_t first_b = pol_->tok_bytes[b0];
-                    if (first_b >= 0x80u && first_b <= 0xBFu) cont_toks.push_back(t);
-                }
+                if (blen == 0) continue;
+                const uint8_t first_b = pol_->tok_bytes[b0];
+                if (first_b >= 0x80u && first_b <= 0xBFu) cont_toks.push_back(t);
                 const uint8_t ns = utf8_step_bytes(UTF8_ST_ROOT, pol_->tok_bytes.data() + b0, blen);
                 if (ns == UTF8_ST_ROOT) {
                     (*th_comp)[t >> 6] |= 1ULL << (t & 63u);

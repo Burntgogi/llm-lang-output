@@ -46,6 +46,8 @@ int32_t llama_sampler_lang_policy_last_status(const struct llama_sampler * smpl)
 const char * llama_sampler_lang_policy_status_str(int32_t status);
 llama_lang_policy_stats llama_sampler_lang_policy_get_stats(const struct llama_sampler * smpl);
 void llama_sampler_lang_policy_set_remaining(struct llama_sampler * smpl, uint32_t remaining);
+// Engine-side prompt observation: called per rendered prompt token (is_generated == false) to track unclosed <think>.
+void llama_sampler_lang_policy_observe_prompt(struct llama_sampler * smpl, int32_t token);
 // Engine-side helper: scan rendered prompt tokens to determine whether generation starts inside an unclosed <think>.
 bool llama_sampler_lang_policy_detect_prompt_think(
     const int32_t * prompt_tokens,

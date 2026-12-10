@@ -409,6 +409,12 @@ void llama_sampler_lang_policy_set_remaining(struct llama_sampler * smpl, uint32
     ctx->session->set_remaining(remaining);
 }
 
+void llama_sampler_lang_policy_observe_prompt(struct llama_sampler * smpl, int32_t token) {
+    if (!smpl || !smpl->ctx || token < 0) return;
+    auto * ctx = static_cast<llama_sampler_lang_policy_ctx *>(smpl->ctx);
+    ctx->session->observe_prompt_token(static_cast<uint32_t>(token));
+}
+
 bool llama_sampler_lang_policy_detect_prompt_think(
     const int32_t * prompt_tokens,
     size_t n_tokens,

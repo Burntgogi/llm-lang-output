@@ -892,6 +892,75 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
     with pytest.raises(RuntimeError, match="complete_only_unsupported_with_think"):
         proc_s(t_logits.clone(), [{**p_s, "__req__": None}])
 
+    # 3c. P1-5: vLLM & SGLang MUST clamp policy budget to engine's real max_tokens / max_new_tokens (=2, R_min=1 -> force </think> immediately!)
+    out_v_cap: list[int] = []
+    params_v_cap = SimpleNamespace(
+        max_tokens=2,
+        extra_args={
+            "lang_policy_profile": "ko",
+            "lang_policy_max_tokens": 4096,
+            "lang_policy_think_open_id": 1,
+            "lang_policy_think_close_id": 2,
+            "lang_policy_think_min_vis_reserve": 1,
+        },
+    )
+    proc_v.update_state(SimpleNamespace(removed=[0], added=[(0, params_v_cap, [5, 1], out_v_cap)], moved=[]))
+    res_v_cap = proc_v.apply(t_logits.clone())
+    assert torch.isfinite(res_v_cap[0, 2]) and torch.isneginf(res_v_cap[0, 7]) and torch.isneginf(res_v_cap[0, 6])
+
+    req_s_cap = SimpleNamespace(
+        origin_input_ids=[5, 1],
+        output_ids=[],
+        sampling_params=SimpleNamespace(max_new_tokens=2),
+    )
+    res_s_cap = proc_s(t_logits.clone(), [{**p_s, "__req__": req_s_cap, "lang_policy_max_tokens": 4096}])
+    assert torch.isfinite(res_s_cap[0, 2]) and torch.isneginf(res_s_cap[0, 7]) and torch.isneginf(res_s_cap[0, 6])
+
+    # 3d. P1-6: Non-visible control token in extra_allow MUST NOT satisfy R_min=1 visible answer obligation!
+    toks_ctrl = list(toks) + [b"<|dummy_ctrl|>", b""]  # 12=control(type 4), 13=empty NORMAL(type 1)
+    vp_ctrl = VocabPack.from_raw(
+        toks_ctrl,
+        [3, 3, 3, 3, 3, 1, 1, 1, 1, 6, 6, 6, 4, 1],
+        [0],
+        {0: "<|im_end|>", 1: "<think>", 2: "</think>", 3: "<tool_call>", 4: "</tool_call>", 12: "<|dummy_ctrl|>"},
+    )
+    eng_ctrl = PolicyEngine("ko", vp_ctrl)
+    sess_c = NativePolicySession(eng_ctrl, max_tokens=6, mthr_delta=0.0, extra_allow=(12,))
+    sess_c.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    assert sess_c.accept_token(2) == STATUS_OK   # </think> -> CHAN_VIS
+    assert sess_c.accept_token(12) == STATUS_OK  # non-visible control token in extra_allow
+    assert sess_c.accept_token(0) == STATUS_REJECTED_COMMIT  # EOS MUST STILL BE BLOCKED (0 visible text emitted)!
+    assert sess_c.accept_token(6) == STATUS_OK   # '원시' satisfies visible obligation
+    assert sess_c.accept_token(0) == STATUS_OK   # EOS now allowed!
+
+    # 3e. P2-1: Empty NORMAL token (13) mask & accept_token MUST agree (both reject mid-UTF-8 and at root in THINK)
+    sess_emp = NativePolicySession(eng_ctrl, max_tokens=6, mthr_delta=0.0)
+    sess_emp.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    assert not sess_emp.valid_bool_mask()[13]
+    assert sess_emp.accept_token(13) == STATUS_REJECTED_COMMIT
+    assert sess_emp.accept_token(9) == STATUS_OK  # 0xE5 mid-UTF-8
+    assert not sess_emp.valid_bool_mask()[13]
+    assert sess_emp.accept_token(13) == STATUS_REJECTED_COMMIT
+
+    # 3f. P1-4: patch_llama_cpp_checkout upgrades V1-patched checkout cleanly to V2 (with think fields + observe_prompt)
+    from llm_lang_output.adapters.llama_cpp.patch_llama_cpp import _MARKER, _MARKER_V1, _PATCH_SPECS
+    v1_tree = tmp_path / "llama_v1"
+    (v1_tree / "common").mkdir(parents=True)
+    (v1_tree / "tools" / "server").mkdir(parents=True)
+    for rel, repls in _PATCH_SPECS:
+        content = "\n".join(v1 if v1 is not None else v2 for _, _, v2, v1 in repls) + "\n"
+        (v1_tree / rel).write_text(content, encoding="utf-8")
+    touched_up = patch_llama_cpp_checkout(v1_tree)
+    assert "common/common.h" in touched_up and "common/sampling.cpp" in touched_up and "tools/server/server-schema.cpp" in touched_up
+    for rel in ("common/common.h", "common/sampling.cpp", "tools/server/server-schema.cpp"):
+        txt = (v1_tree / rel).read_text(encoding="utf-8")
+        assert _MARKER in txt and _MARKER_V1 not in txt
+    assert "lang_policy_think_open_id" in (v1_tree / "common/common.h").read_text(encoding="utf-8")
+    assert "llama_sampler_lang_policy_observe_prompt" in (v1_tree / "common/sampling.cpp").read_text(encoding="utf-8")
+    # Second run is strictly idempotent (zero source rewrites)
+    touched_again = patch_llama_cpp_checkout(v1_tree)
+    assert all(p.startswith("common/") and p.endswith((".hpp", ".h", ".cpp")) and "sampling.cpp" not in p and "common.h" not in p for p in touched_again)
+
 
 # ---------------------------------------------------------------------------
 # 8. Proxy trust boundary, multi-line SSE, per-choice guards, sealed, budget=0

@@ -128,8 +128,14 @@ class LangPolicyLogitsProcessor(_VllmBase):
         if not profile:
             return None
         eng, dc = self._get_device_cache(str(profile))
-        raw_max = extra["lang_policy_max_tokens"] if "lang_policy_max_tokens" in extra else getattr(params, "max_tokens", None)
-        max_toks = parse_max_tokens(raw_max, fallback=4096)
+        raw_policy_max = extra.get("lang_policy_max_tokens")
+        raw_engine_max = getattr(params, "max_tokens", None)
+        if raw_policy_max is not None and raw_engine_max is not None:
+            max_toks = min(parse_max_tokens(raw_policy_max), parse_max_tokens(raw_engine_max))
+        elif raw_engine_max is not None:
+            max_toks = parse_max_tokens(raw_engine_max)
+        else:
+            max_toks = parse_max_tokens(raw_policy_max, fallback=4096)
         mthr_delta = float(extra.get("lang_policy_mthr_delta", 2.0))
         mthr_margin = float(extra.get("lang_policy_mthr_margin", 0.5))
         if not np.isfinite(mthr_delta) or mthr_delta < 0.0 or not np.isfinite(mthr_margin) or mthr_margin < 0.0:
