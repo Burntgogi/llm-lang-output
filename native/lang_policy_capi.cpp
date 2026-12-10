@@ -184,6 +184,22 @@ LP_API void lp_session_set_think_tokens(void* sess, uint32_t think_open_id, uint
     }
 }
 
+LP_API void lp_session_configure_think(void* sess, uint32_t think_open_id, uint32_t think_close_id,
+                                       int32_t start_in_think, uint32_t min_vis_reserve,
+                                       int32_t allow_tool, int32_t allow_eos) {
+    if (auto* s = S(sess)) {
+        try {
+            s->set_think_tokens(
+                ToolTokens::make(think_open_id, think_close_id, s->policy().vocab_size),
+                start_in_think != 0,
+                min_vis_reserve,
+                allow_tool != 0,
+                allow_eos != 0
+            );
+        } catch (...) {}
+    }
+}
+
 LP_API void lp_session_reset(void* sess, uint32_t max_tokens) {
     if (auto* s = S(sess)) s->reset(max_tokens);
 }
@@ -198,6 +214,16 @@ LP_API int32_t lp_session_apply_dense_f32(void* sess, float* logits, uint32_t n)
 LP_API int32_t lp_session_accept_token(void* sess, uint32_t tok) {
     auto* s = S(sess);
     return s ? int32_t(s->accept_token(tok)) : STATUS_INVALID_STATE;
+}
+
+LP_API int32_t lp_session_fill_mask(void* sess, uint64_t* out_bits) {
+    auto* s = S(sess);
+    if (!s || !out_bits) return STATUS_INVALID_STATE;
+    if (s->remaining() == 0) return STATUS_BUDGET_EXCEEDED;
+    s->fill_session_mask(s->remaining() - 1u);
+    const auto& buf = s->last_mask_words();
+    std::memcpy(out_bits, buf.data(), buf.size() * sizeof(uint64_t));
+    return STATUS_OK;
 }
 
 LP_API int32_t lp_session_state(const void* sess, uint16_t* dfa_state, uint8_t* channel,

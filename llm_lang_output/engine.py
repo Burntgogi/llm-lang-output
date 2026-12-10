@@ -71,10 +71,12 @@ def _get_lib() -> C.CDLL:
             "lp_session_create": ([C.c_void_p, C.c_uint32, C.c_float, C.c_float, C.c_uint32, C.c_uint32, u32p, C.c_uint32], C.c_void_p),
             "lp_session_clone": ([C.c_void_p], C.c_void_p),
             "lp_session_set_think_tokens": ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_int32], None),
+            "lp_session_configure_think": ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_int32, C.c_uint32, C.c_int32, C.c_int32], None),
             "lp_session_reset": ([C.c_void_p, C.c_uint32], None),
             "lp_session_free": ([C.c_void_p], None),
             "lp_session_apply_dense_f32": ([C.c_void_p, f32p, C.c_uint32], C.c_int32),
             "lp_session_accept_token": ([C.c_void_p, C.c_uint32], C.c_int32),
+            "lp_session_fill_mask": ([C.c_void_p, u64p], C.c_int32),
             "lp_session_state": ([C.c_void_p, u16p, u8p, u32p, i32p], C.c_int32),
             "lp_session_stats": ([C.c_void_p, u64p, u64p, u64p, u64p, u64p], None),
         }
@@ -381,8 +383,26 @@ class NativePolicySession:
             raise RuntimeError("lp_session_clone failed")
         return NativePolicySession(self.engine, _handle=h)
 
-    def configure_think(self, think_open_id: int, think_close_id: int, *, start_in_think: bool = False) -> None:
-        self._lib.lp_session_set_think_tokens(self._sh, int(think_open_id), int(think_close_id), 1 if start_in_think else 0)
+    def configure_think(
+        self,
+        think_open_id: int,
+        think_close_id: int,
+        *,
+        start_in_think: bool = False,
+        min_vis_reserve: int = 0,
+        allow_tool: bool = False,
+        allow_eos: bool = False,
+    ) -> None:
+        _check_u32_budget(min_vis_reserve, "min_vis_reserve")
+        self._lib.lp_session_configure_think(
+            self._sh,
+            int(think_open_id),
+            int(think_close_id),
+            1 if start_in_think else 0,
+            int(min_vis_reserve),
+            1 if allow_tool else 0,
+            1 if allow_eos else 0,
+        )
 
     def reset(self, max_tokens: int) -> None:
         _check_u32_budget(max_tokens, "max_tokens")
@@ -399,6 +419,13 @@ class NativePolicySession:
         if isinstance(tok, bool) or not isinstance(tok, int) or not (0 <= tok < self.engine.vocab_size):
             return STATUS_REJECTED_COMMIT
         return int(self._lib.lp_session_accept_token(self._sh, tok))
+
+    def valid_bool_mask(self) -> np.ndarray:
+        words = np.zeros((self.engine.vocab_size + 63) // 64, dtype=np.uint64)
+        rc = int(self._lib.lp_session_fill_mask(self._sh, words.ctypes.data_as(C.POINTER(C.c_uint64))))
+        if rc != STATUS_OK:
+            raise RuntimeError(f"lp_session_fill_mask failed with status {rc}")
+        return np.unpackbits(words.view(np.uint8), bitorder="little")[: self.engine.vocab_size].astype(bool)
 
     def state(self) -> tuple[int, int, int, int]:
         st, ch, rem, ls = C.c_uint16(), C.c_uint8(), C.c_uint32(), C.c_int32()

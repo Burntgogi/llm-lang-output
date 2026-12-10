@@ -710,18 +710,34 @@ def test_routing_invariants_wrappers_negations_media_and_tools():
     p_zh_exam = resolve_language_plan({}, msgs_zh_exam, operator_enabled=True, engine_certified=True, available_profiles=frozenset(("ko", "ko-cjk")))
     assert p_zh_exam.profile == "ko-cjk" and p_zh_exam.use_mthr is False
 
-    # 6. Real-world regression (fcd406db pos 4730-4742): pure Korean follow-up after tool_result containing kanji `A=原史 B=原始 C=原源 D=原古` -> ko-cjk!
-    msgs_tool_kanji = [
-        {"role": "user", "content": "계속 진행해줘"},
-        {"role": "assistant", "content": "후보를 확인합니다."},
-        {"role": "tool", "content": "A=原史\r\nB=原始\r\nC=原源\r\nD=原古\r\n"},
-        {"role": "user", "content": "왜 멈췄어? 이유 해결해서 계속 진행해봐."},
-    ]
-    p_tool_kanji = resolve_language_plan(
-        {}, msgs_tool_kanji, operator_enabled=True, engine_certified=True,
-        tools_present=True, available_profiles=frozenset(("ko", "ko-cjk")),
+    # 6. Tool outputs NEVER globally downgrade/relax human Korean protection (Astra/GLM Round 2 consensus):
+    #    - `原原原原` or `A=原史 B=原始` in tool output MUST keep `ko` (reasoning protection is via CHAN_THINK, not global ko-cjk!)
+    #    - `тест` Cyrillic word in tool output MUST NOT disable Korean protection (`off/multilingual`)!
+    for tool_out in ("A=原史\r\nB=原始\r\nC=原源\r\nD=原古\r\n", "原原原原", "ERROR: тест failed"):
+        msgs_tool = [
+            {"role": "user", "content": "오류를 설명해줘."},
+            {"role": "tool", "content": tool_out},
+            {"role": "user", "content": "계속 진행해봐."},
+        ]
+        p_t = resolve_language_plan(
+            {}, msgs_tool, operator_enabled=True, engine_certified=True,
+            tools_present=True, available_profiles=frozenset(("ko", "ko-cjk")),
+        )
+        assert p_t.profile == "ko" and p_t.use_mthr is True, f"tool noise relaxed protection for {tool_out!r}: {p_t}"
+
+    # 6b. Repeated single Han char in human turn (`原原原原`, distinct_han=1 < 3) stays `ko`
+    p_rep = resolve_language_plan(
+        {}, [{"role": "user", "content": "이 오류 로그 원인을 설명해: 原原原原"}],
+        operator_enabled=True, engine_certified=True, available_profiles=frozenset(("ko", "ko-cjk")),
     )
-    assert p_tool_kanji.profile == "ko-cjk" and p_tool_kanji.use_mthr is False
+    assert p_rep.profile == "ko"
+
+    # 6c. `evaluate_language_drift` normalizes `ko-cjk -> ko` so sealed + ko-cjk passes Korean prose and catches English drift!
+    from llm_lang_output.serving import evaluate_language_drift
+    v_ok = evaluate_language_drift("한국어 문장으로 자연스럽게 설명하는 답변입니다. 충분한 길이의 한국어 산문이 포함되어 있습니다.", "ko-cjk")
+    assert v_ok.passed and v_ok.status == "pass"
+    v_en = evaluate_language_drift("This entire answer drifted completely into natural English prose instead of Korean.", "ko-cjk")
+    assert not v_en.passed and v_en.status == "drift"
 
     # 7. Korean + Arabic text abstains (never bans Arabic on an Arabic prompt!)
     msgs_arab = [{"role": "user", "content": "다음 아랍어 문장의 뜻을 설명해줘: هَذَا نَهْرٌ جَمِيلٌ"}]
@@ -729,42 +745,152 @@ def test_routing_invariants_wrappers_negations_media_and_tools():
     assert p_arab.mode == "off" and p_arab.header_value == "off/multilingual"
 
 
-def test_chan_think_prevents_kanji_rewrite_loop_while_protecting_visible_output():
-    """Regression for fcd406db: inside <think>...</think>, Han/Kana are allowed & MTHR is suppressed;
-    once </think> closes, visible output enforces strict `ko` (0 Han) + MTHR."""
+def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
+    """Comprehensive Stage 2 verification:
+    1. NativePolicySession CHAN_THINK 5 invariants: MTHR suppression, R_min visible reserve,
+       -inf </think> -> EMPTY_SUPPORT without mutation, UTF-8 byte boundary guard before </think>,
+       template allow_tool round-trip (THINK -> TOOL -> THINK -> VIS), and allow_eos think-only mode.
+    2. Proxy injection of think fields across llama_cpp / vllm / sglang.
+    3. vLLM V1 & SGLang engine-side `start_in_think` detection from rendered prompt_ids + SGLang complete_only fail-closed.
+    """
     toks = [
         b"<|im_end|>", b"<think>", b"</think>", b"<tool_call>", b"</tool_call>",
         b"total", "원시".encode(), "原始".encode(), "原史".encode(),
+        bytes([0xE5]), bytes([0x8E]), bytes([0x9F]),  # split UTF-8 bytes for '原' (E5 8E 9F)
     ]
-    vp = VocabPack.from_raw(toks, [3, 3, 3, 3, 3, 1, 1, 1, 1], [0], {0: "<|im_end|>", 1: "<think>", 2: "</think>", 3: "<tool_call>", 4: "</tool_call>"})
+    vp = VocabPack.from_raw(
+        toks,
+        [3, 3, 3, 3, 3, 1, 1, 1, 1, 6, 6, 6],
+        [0],
+        {0: "<|im_end|>", 1: "<think>", 2: "</think>", 3: "<tool_call>", 4: "</tool_call>"},
+    )
     eng = PolicyEngine("ko", vp)
-    sess = NativePolicySession(eng, max_tokens=5, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
-    sess.configure_think(1, 2, start_in_think=True)
-    assert sess.state()[:3] == (0, CHAN_THINK, 5)
 
-    # Inside CHAN_THINK: Han '原始' (7) & '原史' (8) allowed with NO MTHR rewrite to '원시' (6), EOS (0) & tool_open (3) blocked
+    # 1a. Basic CHAN_THINK MTHR suppression + R_min=1 visible reserve + -inf EMPTY_SUPPORT
+    sess = NativePolicySession(eng, max_tokens=3, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
+    sess.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    assert sess.state()[:3] == (0, CHAN_THINK, 3)
+
     logits = np.full(eng.vocab_size, -5.0, dtype=np.float32)
     logits[7] = 12.0  # '原始'
     logits[6] = 4.0   # '원시'
+    logits[2] = 1.0   # '</think>'
     st, masked = sess.apply_dense_f32(logits)
     assert st == STATUS_OK
-    assert masked[7] == pytest.approx(12.0)
-    assert masked[6] == pytest.approx(4.0)  # MTHR NOT triggered in CHAN_THINK!
+    assert masked[7] == pytest.approx(12.0) and masked[6] == pytest.approx(4.0)  # MTHR suppressed
     assert np.isneginf(masked[0]) and np.isneginf(masked[1]) and np.isneginf(masked[3])
+    assert sess.accept_token(7) == STATUS_OK  # rem=2
 
-    assert sess.accept_token(7) == STATUS_OK  # Emit '原始' in <think>
-    assert sess.accept_token(2) == STATUS_OK  # Emit </think> -> back to CHAN_VIS!
-    assert sess.state()[:3] == (0, CHAN_VIS, 3)
+    # Next step has rem=2 (rem_after=1 == R_min=1): MUST force </think>(2) early to preserve visible slot!
+    st_f, masked_f = sess.apply_dense_f32(logits)
+    assert st_f == STATUS_OK
+    assert np.isfinite(masked_f[2]) and np.isneginf(masked_f[7]) and np.isneginf(masked_f[6])
 
-    # In CHAN_VIS after </think>: Han '原始' (7) is strictly banned & MTHR boosts Hangul '원시' (6)!
-    logits2 = np.full(eng.vocab_size, -5.0, dtype=np.float32)
-    logits2[7] = 12.0
-    logits2[5] = 4.2
-    logits2[6] = 3.5
-    st2, masked2 = sess.apply_dense_f32(logits2)
-    assert st2 == STATUS_OK
-    assert np.isneginf(masked2[7])
-    assert masked2[6] == pytest.approx(5.5)
+    # If </think> logit is -inf -> STATUS_EMPTY_SUPPORT and state stays intact!
+    lg_ninf = np.full(eng.vocab_size, 10.0, dtype=np.float32)
+    lg_ninf[2] = -np.inf
+    st_empty, _ = sess.apply_dense_f32(lg_ninf)
+    assert st_empty == STATUS_EMPTY_SUPPORT
+    assert sess.state()[:3] == (0, CHAN_THINK, 2)
+
+    assert sess.accept_token(2) == STATUS_OK  # </think> -> CHAN_VIS, rem=1
+    assert sess.state()[:3] == (0, CHAN_VIS, 1)
+
+    # First VIS token with R_min=1 and vis_emitted=False: EOS(0) AND Han(7) blocked; MTHR boosts '원시'(6)!
+    logits_v = np.full(eng.vocab_size, -5.0, dtype=np.float32)
+    logits_v[0] = 50.0  # EOS blocked before any visible content
+    logits_v[7] = 12.0  # Han blocked
+    logits_v[5] = 4.2   # 'total'
+    logits_v[6] = 3.5   # '원시'
+    st_v, masked_v = sess.apply_dense_f32(logits_v)
+    assert st_v == STATUS_OK
+    assert np.isneginf(masked_v[0]) and np.isneginf(masked_v[7])
+    assert masked_v[6] == pytest.approx(5.5)
+
+    # 1b. UTF-8 byte boundary guard inside CHAN_THINK: mid-sequence blocks </think>, completing allows </think>
+    sess_u = NativePolicySession(eng, max_tokens=10, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
+    sess_u.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    assert sess_u.accept_token(9) == STATUS_OK   # 0xE5
+    assert sess_u.accept_token(2) == STATUS_REJECTED_COMMIT  # </think> forbidden mid-UTF-8!
+    assert sess_u.accept_token(10) == STATUS_OK  # 0x8E
+    assert sess_u.accept_token(2) == STATUS_REJECTED_COMMIT  # still mid-UTF-8!
+    assert sess_u.accept_token(11) == STATUS_OK  # 0x9F completes '原'
+    assert sess_u.accept_token(2) == STATUS_OK   # </think> now allowed!
+    assert sess_u.state()[:3] == (0, CHAN_VIS, 6)
+
+    # 1c. Template allow_tool=True inside CHAN_THINK: <tool_call> -> Han -> </tool_call> returns to CHAN_THINK!
+    sess_t = NativePolicySession(eng, max_tokens=10, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
+    sess_t.configure_think(1, 2, start_in_think=True, min_vis_reserve=1, allow_tool=True)
+    assert sess_t.accept_token(3) == STATUS_OK  # <tool_call> -> CHAN_TOOL
+    assert sess_t.state()[1] == CHAN_TOOL
+    assert sess_t.accept_token(7) == STATUS_OK  # Han inside tool
+    assert sess_t.accept_token(4) == STATUS_OK  # </tool_call> -> returns to CHAN_THINK!
+    assert sess_t.state()[1] == CHAN_THINK
+    assert sess_t.accept_token(2) == STATUS_OK  # </think> -> CHAN_VIS
+    assert sess_t.state()[1] == CHAN_VIS
+
+    # 1d. Template allow_eos=True think-only mode (min_vis_reserve=0) allows EOS at UTF-8 boundary inside CHAN_THINK
+    sess_e = NativePolicySession(eng, max_tokens=5, mthr_delta=2.0, mthr_margin=0.5)
+    sess_e.configure_think(1, 2, start_in_think=True, min_vis_reserve=0, allow_eos=True)
+    assert sess_e.accept_token(7) == STATUS_OK
+    assert sess_e.accept_token(0) == STATUS_OK
+
+    # 2. Proxy injection + vLLM V1 + SGLang end-to-end THINK wiring
+    qv = QualifiedVocab(vp, "synthetic", "hf-bytelevel", {"type": "ByteLevel"}, 3, 4, "0" * 64, think_open_id=1, think_close_id=2)
+    compile_profile_bundle(qv, tmp_path, ("ko",))
+    reg = OperatorTableRegistry(tmp_path)
+    assert reg.manifest.think_open_id == 1 and reg.manifest.think_close_id == 2
+
+    cfg_l = ProxyConfig(backend="llama_cpp", upstream_url="http://127.0.0.1:1", registry=reg, start_in_think=True, think_min_vis_reserve=1)
+    _, fwd_l = prepare_request({"messages": [{"role": "user", "content": "안녕"}]}, cfg_l)
+    assert fwd_l["lang_policy"]["think_open_id"] == 1 and fwd_l["lang_policy"]["think_close_id"] == 2
+    assert fwd_l["lang_policy"]["start_in_think"] is True and fwd_l["lang_policy"]["think_min_vis_reserve"] == 1
+
+    # 3a. vLLM V1 engine-side start_in_think detection from prompt_token_ids (even when extra_args says False!)
+    from types import SimpleNamespace
+    proc_v = LangPolicyLogitsProcessor(device=torch.device("cpu"), registry=reg)
+    out_v: list[int] = []
+    params_v = SimpleNamespace(
+        max_tokens=6,
+        extra_args={
+            "lang_policy_profile": "ko",
+            "lang_policy_think_open_id": 1,
+            "lang_policy_think_close_id": 2,
+            "lang_policy_start_in_think": False,  # Overridden by prompt_token_ids ending with <think>(1)!
+            "lang_policy_think_min_vis_reserve": 1,
+        },
+    )
+    bu = SimpleNamespace(removed=[], added=[(0, params_v, [5, 1], out_v)], moved=[])
+    proc_v.update_state(bu)
+    t_logits = torch.full((1, eng.vocab_size), -5.0, dtype=torch.float32)
+    t_logits[0, 7] = 12.0  # '原始'
+    t_logits[0, 6] = 4.0   # '원시'
+    res_v = proc_v.apply(t_logits.clone())
+    assert float(res_v[0, 7]) == pytest.approx(12.0) and float(res_v[0, 6]) == pytest.approx(4.0)  # Inside THINK!
+    out_v.extend([7, 2])  # Emit '原始' then '</think>'
+    res_v2 = proc_v.apply(t_logits.clone())
+    assert torch.isneginf(res_v2[0, 7]) and float(res_v2[0, 6]) == pytest.approx(6.0)  # Back in VIS with MTHR!
+
+    # 3b. SGLang engine-side detection + complete_only fail-closed when THINK is requested
+    proc_s = SGLangLangPolicyProcessor(registry=reg)
+    req_s = SimpleNamespace(origin_input_ids=[5, 1], output_ids=[])
+    p_s = {
+        "__req__": req_s,
+        "lang_policy_profile": "ko",
+        "lang_policy_max_tokens": 6,
+        "lang_policy_think_open_id": 1,
+        "lang_policy_think_close_id": 2,
+        "lang_policy_think_min_vis_reserve": 1,
+    }
+    res_s = proc_s(t_logits.clone(), [p_s])
+    assert float(res_s[0, 7]) == pytest.approx(12.0)  # Detected start_in_think from origin_input_ids!
+    req_s.output_ids.extend([7, 2])
+    res_s2 = proc_s(t_logits.clone(), [p_s])
+    assert torch.isneginf(res_s2[0, 7]) and float(res_s2[0, 6]) == pytest.approx(6.0)
+
+    # SGLang stateless/complete_only MUST reject THINK requests fail-closed!
+    with pytest.raises(RuntimeError, match="complete_only_unsupported_with_think"):
+        proc_s(t_logits.clone(), [{**p_s, "__req__": None}])
 
 
 # ---------------------------------------------------------------------------

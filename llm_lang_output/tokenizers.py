@@ -32,6 +32,10 @@ _DEFAULT_TOOL_PAIRS: tuple[tuple[str, str], ...] = (
     ("<|tool_call_start|>", "<|tool_call_end|>"),
     ("[TOOL_CALLS]", "[/TOOL_CALLS]"),
 )
+_DEFAULT_THINK_PAIRS: tuple[tuple[str, str], ...] = (
+    ("<think>", "</think>"),
+    ("<|thought|>", "<|/thought|>"),
+)
 
 
 class UnsupportedTokenizerError(ValueError):
@@ -78,17 +82,31 @@ class QualifiedVocab:
     tool_open_id: int | None
     tool_close_id: int | None
     source_sha256: str
+    think_open_id: int | None = None
+    think_close_id: int | None = None
 
 
-def _detect_tool_pair(ctrl: dict[int, str], explicit_pair: tuple[str, str] | None = None) -> tuple[int | None, int | None]:
+def _detect_pair(
+    ctrl: dict[int, str],
+    default_pairs: tuple[tuple[str, str], ...],
+    explicit_pair: tuple[str, str] | None = None,
+) -> tuple[int | None, int | None]:
     by_text = {txt: tid for tid, txt in ctrl.items()}
-    pairs = (explicit_pair,) if explicit_pair else _DEFAULT_TOOL_PAIRS
+    pairs = (explicit_pair,) if explicit_pair else default_pairs
     for op, cl in pairs:
         oid = by_text.get(op)
         cid = by_text.get(cl)
         if oid is not None and cid is not None and oid != cid:
             return oid, cid
     return None, None
+
+
+def _detect_tool_pair(ctrl: dict[int, str], explicit_pair: tuple[str, str] | None = None) -> tuple[int | None, int | None]:
+    return _detect_pair(ctrl, _DEFAULT_TOOL_PAIRS, explicit_pair)
+
+
+def _detect_think_pair(ctrl: dict[int, str], explicit_pair: tuple[str, str] | None = None) -> tuple[int | None, int | None]:
+    return _detect_pair(ctrl, _DEFAULT_THINK_PAIRS, explicit_pair)
 
 
 _ALLOWED_SP_SEQUENCES: frozenset[tuple[str, ...]] = frozenset((
@@ -263,10 +281,11 @@ def load_hf_tokenizer(
     _finalize_eos(eos_ids, types, tokens, ctrl, "HF tokenizer")
 
     t_open, t_close = _detect_tool_pair(ctrl, tool_pair)
-    # Remove non-special tokens from control_schema except detected tool delimiters / controls
-    clean_ctrl = {k: v for k, v in ctrl.items() if types[k] in (3, 4) or k in (t_open, t_close)}
+    th_open, th_close = _detect_think_pair(ctrl)
+    # Remove non-special tokens from control_schema except detected tool/think delimiters / controls
+    clean_ctrl = {k: v for k, v in ctrl.items() if types[k] in (3, 4) or k in (t_open, t_close, th_open, th_close)}
     vp = VocabPack.from_raw(tokens, types, sorted(eos_ids), clean_ctrl)
-    return QualifiedVocab(vp, "hf-tokenizer-json", dec_kind, dec_cfg, t_open, t_close, src_sha)
+    return QualifiedVocab(vp, "hf-tokenizer-json", dec_kind, dec_cfg, t_open, t_close, src_sha, th_open, th_close)
 
 
 # --- Bounded Pure-Python GGUF v2/v3 Metadata Reader ---
@@ -460,13 +479,14 @@ def load_gguf_tokenizer(
     _finalize_eos(eos_ids, types, tokens, ctrl, "GGUF metadata")
 
     t_open, t_close = _detect_tool_pair(ctrl, tool_pair)
+    th_open, th_close = _detect_think_pair(ctrl)
     dec_cfg = {
         "ggml_model": ggml_model,
         "ggml_pre": ggml_pre,
         "add_space_prefix": meta.get("tokenizer.ggml.add_space_prefix"),
     }
     vp = VocabPack.from_raw(tokens, types, sorted(eos_ids), ctrl)
-    return QualifiedVocab(vp, "gguf", dec_kind, dec_cfg, t_open, t_close, src_sha)
+    return QualifiedVocab(vp, "gguf", dec_kind, dec_cfg, t_open, t_close, src_sha, th_open, th_close)
 
 
 def load_strata_pack(
@@ -481,4 +501,5 @@ def load_strata_pack(
     src_sha = hashlib.sha256(tp.read_bytes() + cp.read_bytes()).hexdigest()
     vp = VocabPack.from_qwen4_tiktoken(tp, cp, vocab_size=vocab_size)
     t_open, t_close = _detect_tool_pair(vp.control_schema, tool_pair)
-    return QualifiedVocab(vp, "strata-tiktoken", "tiktoken-b64", {"vocab_size": vocab_size}, t_open, t_close, src_sha)
+    th_open, th_close = _detect_think_pair(vp.control_schema)
+    return QualifiedVocab(vp, "strata-tiktoken", "tiktoken-b64", {"vocab_size": vocab_size}, t_open, t_close, src_sha, th_open, th_close)

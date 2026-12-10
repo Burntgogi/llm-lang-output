@@ -37,6 +37,12 @@ class ProxyConfig:
     telemetry_log: Path | None = None
     sglang_processor_str: str | None = None
     api_key: str | None = None
+    think_open_id: int | None = None
+    think_close_id: int | None = None
+    start_in_think: bool = False
+    think_min_vis_reserve: int = 0
+    think_allow_tool: bool = False
+    think_allow_eos: bool = False
 
 
 def _normalize_route(raw_path: str) -> str | None:
@@ -89,6 +95,8 @@ def inject_backend_policy(
     has_tools = bool(out.get("tools"))
     tool_open = manifest.tool_open_id if has_tools else None
     tool_close = manifest.tool_close_id if has_tools else None
+    think_open = cfg.think_open_id if cfg.think_open_id is not None else manifest.think_open_id
+    think_close = cfg.think_close_id if cfg.think_close_id is not None else manifest.think_close_id
     max_tokens = _resolve_budget(out)
 
     fields: dict[str, Any] = {
@@ -100,6 +108,13 @@ def inject_backend_policy(
     if tool_open is not None and tool_close is not None:
         fields["tool_open_id"] = int(tool_open)
         fields["tool_close_id"] = int(tool_close)
+    if plan.allow_thinking and think_open is not None and think_close is not None and think_open != think_close:
+        fields["think_open_id"] = int(think_open)
+        fields["think_close_id"] = int(think_close)
+        fields["start_in_think"] = bool(cfg.start_in_think)
+        fields["think_min_vis_reserve"] = max(0, int(cfg.think_min_vis_reserve))
+        fields["think_allow_tool"] = bool(cfg.think_allow_tool)
+        fields["think_allow_eos"] = bool(cfg.think_allow_eos)
 
     if cfg.backend == "llama_cpp":
         out["lang_policy"] = fields

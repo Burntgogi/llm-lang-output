@@ -351,6 +351,11 @@ struct llama_sampler * llama_sampler_init_lang_policy(
     cfg.mthr_delta = params.mthr_delta;
     cfg.mthr_margin = params.mthr_margin;
     cfg.tool_tokens = ToolTokens::make(params.tool_open_id, params.tool_close_id, pol->vocab_size);
+    cfg.think_tokens = ToolTokens::make(params.think_open_id, params.think_close_id, pol->vocab_size);
+    cfg.start_in_think = params.start_in_think;
+    cfg.think_min_vis_reserve = params.think_min_vis_reserve;
+    cfg.think_allow_tool = params.think_allow_tool;
+    cfg.think_allow_eos = params.think_allow_eos;
     cfg.extra_allow = params.extra_allow;
     cfg.require_full_mthr = params.require_full_mthr;
 
@@ -402,4 +407,23 @@ void llama_sampler_lang_policy_set_remaining(struct llama_sampler * smpl, uint32
     if (!smpl || !smpl->ctx) return;
     auto * ctx = static_cast<llama_sampler_lang_policy_ctx *>(smpl->ctx);
     ctx->session->set_remaining(remaining);
+}
+
+bool llama_sampler_lang_policy_detect_prompt_think(
+    const int32_t * prompt_tokens,
+    size_t n_tokens,
+    uint32_t think_open_id,
+    uint32_t think_close_id)
+{
+    if (!prompt_tokens || n_tokens == 0 || think_open_id == 0xFFFFFFFFu ||
+        think_close_id == 0xFFFFFFFFu || think_open_id == think_close_id) {
+        return false;
+    }
+    for (size_t i = n_tokens; i > 0; --i) {
+        const int32_t t = prompt_tokens[i - 1];
+        if (t < 0) continue;
+        if (static_cast<uint32_t>(t) == think_close_id) return false;
+        if (static_cast<uint32_t>(t) == think_open_id) return true;
+    }
+    return false;
 }

@@ -220,42 +220,15 @@ def _script_counts(text: str) -> dict[str, int]:
     return {k: len(rx.findall(text)) for k, rx in _SCRIPTS.items()}
 
 
+def _distinct_han(text: str) -> int:
+    return len(set(_SCRIPTS["han"].findall(text)))
+
+
 def strip_excluded_spans(text: str, protected_literals: tuple[str, ...] = ()) -> str:
     s = _EXCLUDED_RE.sub(" ", text)
     for lit in sorted(protected_literals, key=len, reverse=True):
         if lit: s = s.replace(lit, " ")
     return s
-
-
-def _recent_tool_result_texts(messages: list[dict], *, window: int = 8, max_items: int = 4, max_chars: int = 16384) -> list[str]:
-    """Extract text from recent tool outputs (OpenAI role=tool, Anthropic tool_result, Responses function_call_output)."""
-    out: list[str] = []
-    for m in reversed(messages[-window:]):
-        if len(out) >= max_items:
-            break
-        role = m.get("role")
-        mtype = m.get("type")
-        if role == "tool" or mtype in ("tool_result", "function_call_output"):
-            raw = m.get("content") if "content" in m else m.get("output")
-            if isinstance(raw, str) and raw:
-                out.append(raw[:max_chars])
-            elif isinstance(raw, list):
-                parts = [p.get("text", "") for p in raw if isinstance(p, dict) and isinstance(p.get("text"), str)]
-                if parts:
-                    out.append("\n".join(parts)[:max_chars])
-        elif isinstance(m.get("content"), list):
-            for p in reversed(m["content"]):
-                if len(out) >= max_items:
-                    break
-                if isinstance(p, dict) and p.get("type") in ("tool_result", "function_call_output"):
-                    raw = p.get("content") if "content" in p else p.get("output")
-                    if isinstance(raw, str) and raw:
-                        out.append(raw[:max_chars])
-                    elif isinstance(raw, list):
-                        parts = [c.get("text", "") for c in raw if isinstance(c, dict) and isinstance(c.get("text"), str)]
-                        if parts:
-                            out.append("\n".join(parts)[:max_chars])
-    return out
 
 
 def _content_text(v: object) -> str | None:
@@ -479,7 +452,7 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
     cur_has_non_latn = (
         cur_cnt["hang"] >= 2 or cur_cnt["kana"] >= 2 or cur_cnt["cyrl"] >= 2
         or cur_cnt["arab"] >= 2 or cur_cnt["other"] >= 2
-        or cur_cnt["han"] >= 4
+        or (cur_cnt["han"] >= 4 and _distinct_han(cur_cleaned) >= 3)
         or (cur_cnt["han"] >= 2 and cur_cnt["hang"] == 0 and cur_cnt["kana"] == 0)
     )
 
@@ -498,7 +471,7 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
         if cnt["cyrl"] >= 2: turn_scripts.append("cyrl")
         if cnt["arab"] >= 2: turn_scripts.append("arab")
         if cnt["other"] >= 2: turn_scripts.append("other")
-        if cnt["kana"] == 0 and (cnt["han"] >= 4 or (cnt["han"] >= 2 and cnt["hang"] == 0)):
+        if cnt["kana"] == 0 and ((cnt["han"] >= 4 and _distinct_han(turn_text) >= 3) or (cnt["han"] >= 2 and cnt["hang"] == 0)):
             turn_scripts.append("han")
         if turn_scripts:
             non_latn_turn_scripts.append(set(turn_scripts))
@@ -511,18 +484,9 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
             if d_turn is not None:
                 prior_directive = d_turn
 
+    # Tool results NEVER downgrade or globally relax human-utterance language protection;
+    # reasoning-time CJK inspection is handled structurally via CHAN_THINK channel separation.
     seen_non_latn: set[str] = set().union(*non_latn_turn_scripts[-2:]) if non_latn_turn_scripts else set()
-    # Active tool-output script awareness: if recent tool results (e.g. inspecting ja.js or verifying
-    # kanji codepoints `A=原史 B=原始`) carry substantial CJK/foreign script while the human prompt is Korean,
-    # upgrade `seen_non_latn` so `ko` never blinds the model into a kanji-rewriting verification loop.
-    if seen_non_latn == {"hang"}:
-        for t_txt in _recent_tool_result_texts(messages):
-            t_cnt = _script_counts(t_txt)
-            if t_cnt["kana"] >= 2: seen_non_latn.add("kana")
-            if t_cnt["han"] >= 4: seen_non_latn.add("han")
-            if t_cnt["cyrl"] >= 4: seen_non_latn.add("cyrl")
-            if t_cnt["arab"] >= 4: seen_non_latn.add("arab")
-            if t_cnt["other"] >= 4: seen_non_latn.add("other")
     scripts_seen_t = tuple(sorted(seen_non_latn))
 
     target, reason = auth, ("authoritative" if auth else "")
@@ -540,6 +504,7 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
         incompatible = (
             ("hang" in seen_non_latn and bool(seen_non_latn - {"hang"}))
             or ("cyrl" in seen_non_latn and bool(seen_non_latn - {"cyrl"}))
+            or (len(seen_non_latn) >= 2 and not (seen_non_latn <= {"kana", "han"}))
         )
         if incompatible:
             if mode in ("strict", "sealed") or require_protected:
@@ -629,7 +594,10 @@ def _trigram_containment(source: str, candidate: str) -> float:
 def evaluate_language_drift(text: str, target_language: str, *, protected_literals: tuple[str, ...] = (),
                             source_text: str | None = None, drift_confidence_threshold: float = 0.70) -> DriftVerdict:
     if target_language not in PROFILES: raise ValueError(f"unknown target {target_language!r}")
-    norm_target = "ru" if target_language == "ru-strict-script" else target_language
+    norm_target = (
+        "ru" if target_language == "ru-strict-script"
+        else ("ko" if target_language == "ko-cjk" else target_language)
+    )
     cleaned = strip_excluded_spans(text, protected_literals)
     prot_ratio = max(0.0, min(1.0, 1.0 - len(cleaned) / max(1, len(text))))
 

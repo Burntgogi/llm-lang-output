@@ -29,15 +29,16 @@ except Exception:  # pragma: no cover
         class _VllmBase:  # type: ignore[no-redef]
             pass
 
-from ...engine import CHAN_TOOL, CHAN_VIS, PolicyEngine
+from ...engine import CHAN_THINK, CHAN_TOOL, CHAN_VIS, STATUS_OK, NativePolicySession, PolicyEngine
 from ...manifest import OperatorTableRegistry
 from .._tensor_common import (
     DeviceProfileCache,
-    apply_row_policy,
+    apply_row_policy_session,
+    detect_start_in_think,
+    make_native_session,
     parse_max_tokens,
     parse_tool_pair,
     resolve_table_dir,
-    step_committed_token,
 )
 
 
@@ -46,17 +47,13 @@ class _ReqPolicyState:
     profile: str
     engine: PolicyEngine
     cache: DeviceProfileCache
+    session: NativePolicySession
     output_token_ids: list[int]
     initial_max_tokens: int
     consumed: list[int] = field(default_factory=list)
-    dfa_state: int = 0
-    channel: int = CHAN_VIS
-    remaining: int = 4096
     mthr_delta: float = 2.0
     mthr_margin: float = 0.5
-    tool_open_id: int | None = None
-    tool_close_id: int | None = None
-    extra_allow: tuple[int, ...] = ()
+    has_extra_or_channels: bool = False
     error: str | None = None
 
 
@@ -101,6 +98,8 @@ class LangPolicyLogitsProcessor(_VllmBase):
                     raise ValueError(f"{k} must be finite >= 0")
         if "lang_policy_max_tokens" in extra and extra["lang_policy_max_tokens"] is not None:
             parse_max_tokens(extra["lang_policy_max_tokens"])
+        if "lang_policy_think_min_vis_reserve" in extra and extra["lang_policy_think_min_vis_reserve"] is not None:
+            parse_max_tokens(extra["lang_policy_think_min_vis_reserve"])
 
     def is_argmax_invariant(self) -> bool:
         return False
@@ -116,7 +115,12 @@ class LangPolicyLogitsProcessor(_VllmBase):
             self._dev_cache[key] = dc
         return eng, dc
 
-    def _make_req_state(self, params: Any, output_token_ids: list[int]) -> _ReqPolicyState | None:
+    def _make_req_state(
+        self,
+        params: Any,
+        output_token_ids: list[int],
+        prompt_token_ids: Any = None,
+    ) -> _ReqPolicyState | None:
         extra = getattr(params, "extra_args", None) or {}
         if not isinstance(extra, dict):
             return None
@@ -133,25 +137,52 @@ class LangPolicyLogitsProcessor(_VllmBase):
         t_open, t_close = parse_tool_pair(
             extra.get("lang_policy_tool_open_id"), extra.get("lang_policy_tool_close_id"), eng.vocab_size, dc.eos_set
         )
+        th_open, th_close = parse_tool_pair(
+            extra.get("lang_policy_think_open_id"), extra.get("lang_policy_think_close_id"), eng.vocab_size, dc.eos_set
+        )
+        if th_open is not None and t_open is not None and len({t_open, t_close, th_open, th_close}) != 4:
+            th_open, th_close = None, None
+        start_in_think = (
+            detect_start_in_think(prompt_token_ids, th_open, th_close)
+            if prompt_token_ids
+            else bool(extra.get("lang_policy_start_in_think", False))
+        )
+        min_vis_reserve = parse_max_tokens(extra.get("lang_policy_think_min_vis_reserve"), fallback=0)
+        allow_tool = bool(extra.get("lang_policy_think_allow_tool", False))
+        allow_eos = bool(extra.get("lang_policy_think_allow_eos", False))
         ea = tuple(int(x) for x in (extra.get("lang_policy_extra_allow") or ()) if 0 <= int(x) < eng.vocab_size)
+        sess = make_native_session(
+            eng,
+            max_tokens=max_toks,
+            mthr_delta=mthr_delta,
+            mthr_margin=mthr_margin,
+            t_open=t_open,
+            t_close=t_close,
+            extra_allow=ea,
+            th_open=th_open,
+            th_close=th_close,
+            start_in_think=start_in_think,
+            think_min_vis_reserve=min_vis_reserve,
+            think_allow_tool=allow_tool,
+            think_allow_eos=allow_eos,
+        )
+        has_extra = bool(ea) or (t_open is not None) or (th_open is not None) or (min_vis_reserve > 0)
         st = _ReqPolicyState(
-            profile=str(profile), engine=eng, cache=dc, output_token_ids=output_token_ids,
-            initial_max_tokens=max_toks, remaining=max_toks,
+            profile=str(profile), engine=eng, cache=dc, session=sess,
+            output_token_ids=output_token_ids, initial_max_tokens=max_toks,
             mthr_delta=mthr_delta, mthr_margin=mthr_margin,
-            tool_open_id=t_open, tool_close_id=t_close, extra_allow=ea,
+            has_extra_or_channels=has_extra,
         )
         self._reconcile(st)
         return st
 
     def _reconcile(self, st: _ReqPolicyState) -> None:
-        """Advance DFA + CH_TOOL + budget on monotonic appends; replay cleanly on any retraction or suffix replacement."""
+        """Advance native PolicySession on monotonic appends; replay cleanly on any retraction or suffix replacement."""
         out = st.output_token_ids
         cur_len = len(out)
         prev_len = len(st.consumed)
         if cur_len < prev_len or (prev_len > 0 and out[:prev_len] != st.consumed):
-            st.dfa_state = 0
-            st.channel = CHAN_VIS
-            st.remaining = st.initial_max_tokens
+            st.session.reset(st.initial_max_tokens)
             st.consumed.clear()
             st.error = None
             prev_len = 0
@@ -159,14 +190,9 @@ class LangPolicyLogitsProcessor(_VllmBase):
             return
         for idx in range(prev_len, cur_len):
             tok = int(out[idx])
-            try:
-                st.dfa_state, st.channel, st.remaining = step_committed_token(
-                    st.engine, st.dfa_state, st.channel, st.remaining, tok,
-                    st.tool_open_id, st.tool_close_id, st.extra_allow,
-                    st.cache.eos_set, st.cache.normal_byte_np,
-                )
-            except RuntimeError as exc:
-                st.error = str(exc)
+            rc = st.session.accept_token(tok)
+            if rc != STATUS_OK:
+                st.error = f"rejected_commit_token_{tok}_status_{rc}"
                 return
             st.consumed.append(tok)
 
@@ -178,8 +204,9 @@ class LangPolicyLogitsProcessor(_VllmBase):
             self._req_states.pop(idx, None)
         for item in getattr(batch_update, "added", ()):
             idx, params = item[0], item[1]
+            prompt_ids = item[2] if len(item) >= 4 else None
             out_ids = item[3] if len(item) >= 4 else item[2]
-            req_st = self._make_req_state(params, out_ids)
+            req_st = self._make_req_state(params, out_ids, prompt_ids)
             if req_st is not None:
                 self._req_states[idx] = req_st
             else:
@@ -214,14 +241,16 @@ class LangPolicyLogitsProcessor(_VllmBase):
             if st.error is not None:
                 raise RuntimeError(f"llm-lang-output request row {row_idx} failed: {st.error}")
             self.stats["apply_rows"] += 1
-            if st.channel == CHAN_TOOL:
+            _, ch, _, _ = st.session.state()
+            if ch == CHAN_TOOL:
                 self.stats["tool_rows"] += 1
+            elif ch == CHAN_THINK:
+                self.stats["think_rows"] = self.stats.get("think_rows", 0) + 1
             try:
-                fb, mt = apply_row_policy(
-                    logits[row_idx], st.engine, st.cache,
-                    st.dfa_state, st.channel, st.remaining,
+                fb, mt = apply_row_policy_session(
+                    logits[row_idx], st.session, st.cache,
                     st.mthr_delta, st.mthr_margin,
-                    st.tool_open_id, st.tool_close_id, st.extra_allow,
+                    has_extra_or_channels=st.has_extra_or_channels,
                 )
             except RuntimeError as exc:
                 raise RuntimeError(f"llm-lang-output row {row_idx}: {exc}") from exc

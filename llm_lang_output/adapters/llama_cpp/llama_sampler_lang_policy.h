@@ -15,6 +15,12 @@ struct llama_lang_policy_params {
     float       mthr_margin   = 0.5f;
     uint32_t    tool_open_id  = 0xFFFFFFFFu;
     uint32_t    tool_close_id = 0xFFFFFFFFu;
+    uint32_t    think_open_id = 0xFFFFFFFFu;
+    uint32_t    think_close_id = 0xFFFFFFFFu;
+    bool        start_in_think = false;
+    uint32_t    think_min_vis_reserve = 0;
+    bool        think_allow_tool = false;
+    bool        think_allow_eos = false;
     std::vector<uint32_t> extra_allow;
     bool        require_full_mthr = false;
 };
@@ -40,3 +46,9 @@ int32_t llama_sampler_lang_policy_last_status(const struct llama_sampler * smpl)
 const char * llama_sampler_lang_policy_status_str(int32_t status);
 llama_lang_policy_stats llama_sampler_lang_policy_get_stats(const struct llama_sampler * smpl);
 void llama_sampler_lang_policy_set_remaining(struct llama_sampler * smpl, uint32_t remaining);
+// Engine-side helper: scan rendered prompt tokens to determine whether generation starts inside an unclosed <think>.
+bool llama_sampler_lang_policy_detect_prompt_think(
+    const int32_t * prompt_tokens,
+    size_t n_tokens,
+    uint32_t think_open_id,
+    uint32_t think_close_id);

@@ -50,6 +50,8 @@ class TableManifest:
     tool_open_id: int | None
     tool_close_id: int | None
     tables: dict[str, ProfileTableEntry]
+    think_open_id: int | None = None
+    think_close_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -76,6 +78,8 @@ class TableManifest:
             tool_open_id=None if d.get("tool_open_id") is None else int(d["tool_open_id"]),
             tool_close_id=None if d.get("tool_close_id") is None else int(d["tool_close_id"]),
             tables=tables,
+            think_open_id=None if d.get("think_open_id") is None else int(d["think_open_id"]),
+            think_close_id=None if d.get("think_close_id") is None else int(d["think_close_id"]),
         )
 
 
@@ -140,6 +144,8 @@ def compile_profile_bundle(
         tool_open_id=qvocab.tool_open_id,
         tool_close_id=qvocab.tool_close_id,
         tables=entries,
+        think_open_id=qvocab.think_open_id,
+        think_close_id=qvocab.think_close_id,
     )
     _atomic_write_bytes(dest / "manifest.json", (json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return manifest

@@ -9,7 +9,7 @@ try:
 except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
-from ..engine import CHAN_TOOL, CHAN_VIS, INVALID_STATE, PolicyEngine
+from ..engine import CHAN_THINK, CHAN_TOOL, CHAN_VIS, INVALID_STATE, STATUS_OK, NativePolicySession, PolicyEngine
 
 
 def resolve_table_dir(table_dir: str | None = None) -> str | None:
@@ -40,6 +40,60 @@ def parse_tool_pair(
     if 0 <= op < vocab_size and 0 <= cl < vocab_size and op != cl and op not in eos_set and cl not in eos_set:
         return op, cl
     return None, None
+
+
+def detect_start_in_think(
+    prompt_ids: Any,
+    think_open_id: int | None,
+    think_close_id: int | None,
+) -> bool:
+    """Engine-side single source of truth: True iff rendered prompt ends inside an unclosed <think>."""
+    if think_open_id is None or think_close_id is None or think_open_id == think_close_id or not prompt_ids:
+        return False
+    for raw in reversed(prompt_ids):
+        tok = int(raw)
+        if tok == think_close_id:
+            return False
+        if tok == think_open_id:
+            return True
+    return False
+
+
+def make_native_session(
+    eng: PolicyEngine,
+    *,
+    max_tokens: int,
+    mthr_delta: float,
+    mthr_margin: float,
+    t_open: int | None,
+    t_close: int | None,
+    extra_allow: tuple[int, ...],
+    th_open: int | None,
+    th_close: int | None,
+    start_in_think: bool,
+    think_min_vis_reserve: int,
+    think_allow_tool: bool,
+    think_allow_eos: bool,
+) -> NativePolicySession:
+    sess = NativePolicySession(
+        eng,
+        max_tokens=max_tokens,
+        mthr_delta=mthr_delta,
+        mthr_margin=mthr_margin,
+        tool_open_id=t_open,
+        tool_close_id=t_close,
+        extra_allow=extra_allow,
+    )
+    if th_open is not None and th_close is not None:
+        sess.configure_think(
+            th_open,
+            th_close,
+            start_in_think=start_in_think,
+            min_vis_reserve=think_min_vis_reserve,
+            allow_tool=think_allow_tool,
+            allow_eos=think_allow_eos,
+        )
+    return sess
 
 
 class DeviceProfileCache:
@@ -221,6 +275,71 @@ def apply_row_policy(
     forbid_blocked = False
     mthr_fired = False
     if not is_tool:
+        nb = dc._on_device(dc.normal_byte, row.device)
+        forbid_finite = (~allowed) & nb & torch.isfinite(row_v)
+        if bool(forbid_finite.any().item()):
+            max_valid = torch.where(allowed_finite, row_v, ninf_t).max()
+            max_forbid = torch.where(forbid_finite, row_v, ninf_t).max()
+            if bool((max_forbid > max_valid).item()):
+                forbid_blocked = True
+                if mthr_delta > 0.0 and dfa_state < eng.num_roots and bool((max_forbid > max_valid + mthr_margin).item()):
+                    mthr_fired = True
+
+    row_v.masked_fill_(~allowed, ninf)
+    if V < v_dim:
+        row[V:].fill_(ninf)
+
+    if mthr_fired:
+        ts_mask = dc._on_device(dc.target_script, row.device)
+        root_mask = dc._on_device(dc.root_complete[dfa_state], row.device)
+        boost_mask = allowed & root_mask & ts_mask & torch.isfinite(row_v)
+        fmax = float(torch.finfo(row_v.dtype).max) if row_v.is_floating_point() else float("inf")
+        boosted = torch.clamp(row_v + mthr_delta, max=fmax)
+        row_v.copy_(torch.where(boost_mask, boosted, row_v))
+
+    return forbid_blocked, mthr_fired
+
+
+def apply_row_policy_session(
+    row: Any,
+    sess: NativePolicySession,
+    dc: DeviceProfileCache,
+    mthr_delta: float,
+    mthr_margin: float,
+    *,
+    has_extra_or_channels: bool = True,
+) -> tuple[bool, bool]:
+    """In-place fail-closed masking + native-parity MTHR backed by native PolicySession (single source of truth)."""
+    assert torch is not None
+    eng = sess.engine
+    v_dim = int(row.shape[0])
+    V = eng.vocab_size
+    if v_dim < V:
+        raise RuntimeError(f"vocab_size_mismatch: logits width {v_dim} < policy vocab {V}")
+    dfa_state, channel, remaining, _ = sess.state()
+    if remaining <= 0:
+        raise RuntimeError("budget_exceeded")
+
+    ninf = float("-inf")
+    row_v = row[:V]
+    is_passthrough = channel in (CHAN_TOOL, CHAN_THINK)
+
+    if not is_passthrough and not has_extra_or_channels:
+        allowed = dc.get_allowed_mask(dfa_state, remaining - 1, row.device)
+    else:
+        allowed = torch.from_numpy(sess.valid_bool_mask()).to(device=row.device, dtype=torch.bool)
+
+    ninf_t = torch.tensor(ninf, dtype=row_v.dtype, device=row.device)
+    allowed_nonfinite = allowed & (torch.isnan(row_v) | torch.isposinf(row_v))
+    if bool(allowed_nonfinite.any().item()):
+        raise RuntimeError("non_finite_logit")
+    allowed_finite = allowed & torch.isfinite(row_v)
+    if not bool(allowed_finite.any().item()):
+        raise RuntimeError("empty_support")
+
+    forbid_blocked = False
+    mthr_fired = False
+    if not is_passthrough:
         nb = dc._on_device(dc.normal_byte, row.device)
         forbid_finite = (~allowed) & nb & torch.isfinite(row_v)
         if bool(forbid_finite.any().item()):
