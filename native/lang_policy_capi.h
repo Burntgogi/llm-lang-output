@@ -48,6 +48,7 @@ LP_API void*    lp_session_create(const void* policy_handle, uint32_t max_tokens
                                   uint32_t tool_open_id, uint32_t tool_close_id,
                                   const uint32_t* extra_allow, uint32_t extra_allow_n);
 LP_API void*    lp_session_clone(const void* sess);
+LP_API void     lp_session_set_think_tokens(void* sess, uint32_t think_open_id, uint32_t think_close_id, int32_t start_in_think);
 LP_API void     lp_session_reset(void* sess, uint32_t max_tokens);
 LP_API void     lp_session_free(void* sess);
 LP_API int32_t  lp_session_apply_dense_f32(void* sess, float* logits, uint32_t n);

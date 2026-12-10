@@ -176,6 +176,14 @@ LP_API void* lp_session_clone(const void* sess) {
     catch (...) { return nullptr; }
 }
 
+LP_API void lp_session_set_think_tokens(void* sess, uint32_t think_open_id, uint32_t think_close_id, int32_t start_in_think) {
+    if (auto* s = S(sess)) {
+        try {
+            s->set_think_tokens(ToolTokens::make(think_open_id, think_close_id, s->policy().vocab_size), start_in_think != 0);
+        } catch (...) {}
+    }
+}
+
 LP_API void lp_session_reset(void* sess, uint32_t max_tokens) {
     if (auto* s = S(sess)) s->reset(max_tokens);
 }

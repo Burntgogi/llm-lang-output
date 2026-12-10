@@ -17,8 +17,9 @@
 
 namespace lang_policy {
 
-constexpr uint8_t CHAN_VIS  = 0;
-constexpr uint8_t CHAN_TOOL = 1;
+constexpr uint8_t CHAN_VIS   = 0;
+constexpr uint8_t CHAN_TOOL  = 1;
+constexpr uint8_t CHAN_THINK = 2;
 
 struct ToolTokens {
     uint32_t open_id  = UINT32_MAX;
@@ -41,6 +42,8 @@ struct SessionConfig {
     float    mthr_delta       = 2.0f;
     float    mthr_margin      = 0.5f;
     ToolTokens tool_tokens    = {};
+    ToolTokens think_tokens   = {};
+    bool     start_in_think   = false;
     std::vector<uint32_t> extra_allow;
     bool     require_full_mthr = false;
 };
@@ -80,24 +83,22 @@ public:
                 cfg_.tool_tokens = ToolTokens{};
             }
         }
-        // Precompute immutable CHAN_TOOL bitset (shared across clones in O(1))
-        auto tb = std::make_shared<std::vector<uint64_t>>(pol_->bit_words, 0ULL);
-        if (cfg_.tool_tokens.enabled) {
-            *tb = pol_->normal_byte_bits;
-            for (uint32_t tid : cfg_.extra_allow) (*tb)[tid >> 6] |= 1ULL << (tid & 63u);
-            (*tb)[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
-            for (uint32_t eid : pol_->eos_ids) (*tb)[eid >> 6] &= ~(1ULL << (eid & 63u));
-            (*tb)[cfg_.tool_tokens.open_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.open_id & 63u));
-        }
-        tool_allowed_bits_ = std::move(tb);
+        rebuild_channel_bitsets();
         mask_buf_.resize(pol_->bit_words, 0ULL);
+        reset(cfg_.max_tokens);
+    }
+
+    void set_think_tokens(ToolTokens think_toks, bool start_in_think = false) {
+        cfg_.think_tokens = think_toks;
+        cfg_.start_in_think = start_in_think;
+        rebuild_channel_bitsets();
         reset(cfg_.max_tokens);
     }
 
     void reset(uint32_t max_tokens) noexcept {
         cfg_.max_tokens = max_tokens;
         dfa_state_ = 0;
-        channel_ = CHAN_VIS;
+        channel_ = (cfg_.think_tokens.enabled && cfg_.start_in_think) ? CHAN_THINK : CHAN_VIS;
         remaining_ = max_tokens;
         last_status_ = STATUS_OK;
         stats_ = SessionStats{};
@@ -131,9 +132,23 @@ public:
             uint8_t tt = pol_->tok_types[tok];
             return (tt == 1 || tt == 6) || is_extra_allowed(tok);
         }
+        if (channel_ == CHAN_THINK) {
+            if (!cfg_.think_tokens.enabled) return false;
+            if (pol_->is_eos_flag[tok] || tok == cfg_.think_tokens.open_id) return false;
+            if (cfg_.tool_tokens.enabled && (tok == cfg_.tool_tokens.open_id || tok == cfg_.tool_tokens.close_id))
+                return false;
+            if (rem_after == 0) return tok == cfg_.think_tokens.close_id;
+            if (tok == cfg_.think_tokens.close_id) return true;
+            uint8_t tt = pol_->tok_types[tok];
+            return (tt == 1 || tt == 6) || is_extra_allowed(tok);
+        }
         if (cfg_.tool_tokens.enabled) {
             if (tok == cfg_.tool_tokens.open_id) return (dfa_state_ < pol_->dfa.num_roots) && (rem_after >= 1u);
             if (tok == cfg_.tool_tokens.close_id) return false;
+        }
+        if (cfg_.think_tokens.enabled) {
+            if (tok == cfg_.think_tokens.open_id) return (dfa_state_ < pol_->dfa.num_roots) && (rem_after >= 1u);
+            if (tok == cfg_.think_tokens.close_id) return false;
         }
         if (pol_->is_allowed(dfa_state_, tok, rem_after)) return true;
         return (dfa_state_ < pol_->dfa.num_roots) && is_extra_allowed(tok);
@@ -143,14 +158,16 @@ public:
     void fill_session_mask(uint32_t rem_after) noexcept {
         uint64_t* out = mask_buf_.data();
         const size_t nbytes = size_t(pol_->bit_words) * sizeof(uint64_t);
-        if (channel_ == CHAN_TOOL) {
-            if (!cfg_.tool_tokens.enabled) {
+        if (channel_ == CHAN_TOOL || channel_ == CHAN_THINK) {
+            const ToolTokens& ch_toks = (channel_ == CHAN_TOOL) ? cfg_.tool_tokens : cfg_.think_tokens;
+            const auto& ch_bits = (channel_ == CHAN_TOOL) ? tool_allowed_bits_ : think_allowed_bits_;
+            if (!ch_toks.enabled) {
                 std::memset(out, 0, nbytes);
             } else if (rem_after == 0) {
                 std::memset(out, 0, nbytes);
-                out[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
+                out[ch_toks.close_id >> 6] |= 1ULL << (ch_toks.close_id & 63u);
             } else {
-                std::memcpy(out, tool_allowed_bits_->data(), nbytes);
+                std::memcpy(out, ch_bits->data(), nbytes);
             }
             return;
         }
@@ -159,12 +176,14 @@ public:
         if (at_root) {
             for (uint32_t tid : cfg_.extra_allow) out[tid >> 6] |= 1ULL << (tid & 63u);
         }
-        if (cfg_.tool_tokens.enabled) {
-            const uint32_t op = cfg_.tool_tokens.open_id, cl = cfg_.tool_tokens.close_id;
-            if (at_root && rem_after >= 1u) out[op >> 6] |= 1ULL << (op & 63u);
-            else out[op >> 6] &= ~(1ULL << (op & 63u));
-            out[cl >> 6] &= ~(1ULL << (cl & 63u));
-        }
+        auto apply_pair = [&](const ToolTokens& pair) {
+            if (!pair.enabled) return;
+            if (at_root && rem_after >= 1u) out[pair.open_id >> 6] |= 1ULL << (pair.open_id & 63u);
+            else out[pair.open_id >> 6] &= ~(1ULL << (pair.open_id & 63u));
+            out[pair.close_id >> 6] &= ~(1ULL << (pair.close_id & 63u));
+        };
+        apply_pair(cfg_.tool_tokens);
+        apply_pair(cfg_.think_tokens);
     }
 
     // Pure logit mutation over dense [0..n-1] array (n must equal vocab_size).
@@ -175,8 +194,8 @@ public:
         if (remaining_ == 0) return (last_status_ = STATUS_BUDGET_EXCEEDED);
 
         const uint32_t rem_after = remaining_ - 1u;
-        const bool is_tool = (channel_ == CHAN_TOOL);
-        if (is_tool) stats_.tool_steps++;
+        const bool is_passthrough = (channel_ == CHAN_TOOL || channel_ == CHAN_THINK);
+        if (channel_ == CHAN_TOOL) stats_.tool_steps++;
         fill_session_mask(rem_after);
 
         const float ninf = -std::numeric_limits<float>::infinity();
@@ -196,7 +215,7 @@ public:
 
             for (; w < full_words; ++w) {
                 const uint64_t m = mask[w];
-                const uint64_t fnb = is_tool ? 0ULL : ((~m) & nb[w]);
+                const uint64_t fnb = is_passthrough ? 0ULL : ((~m) & nb[w]);
                 float* lp = logits + (size_t(w) << 6);
                 if (m == ~0ULL) {
                     // All 64 allowed: zero writes!
@@ -279,7 +298,7 @@ public:
             const uint32_t base = w << 6;
             const uint32_t end = std::min(base + 64u, n);
             const uint64_t m = mask[w];
-            const uint64_t fnb = is_tool ? 0ULL : ((~m) & nb[w]);
+            const uint64_t fnb = is_passthrough ? 0ULL : ((~m) & nb[w]);
             for (uint32_t t = base; t < end; ++t) {
                 const uint64_t bit = 1ULL << (t & 63u);
                 const float v = logits[t];
@@ -297,7 +316,7 @@ public:
         }
 
         if (finite_valid == 0) return (last_status_ = STATUS_EMPTY_SUPPORT);
-        if (!is_tool && max_forbid > max_valid) {
+        if (!is_passthrough && max_forbid > max_valid) {
             stats_.forbid_top1_blocked++;
             if (cfg_.mthr_delta > 0.0f && dfa_state_ < pol_->dfa.num_roots &&
                 max_forbid > max_valid + cfg_.mthr_margin) {
@@ -329,12 +348,12 @@ public:
         stats_.apply_calls++;
         if (!elems && count > 0) return (last_status_ = STATUS_INVALID_STATE);
         if (remaining_ == 0) return (last_status_ = STATUS_BUDGET_EXCEEDED);
-        const bool is_tool = (channel_ == CHAN_TOOL);
-        if (!is_full_vocab && cfg_.require_full_mthr && cfg_.mthr_delta > 0.0f && !is_tool)
+        const bool is_passthrough = (channel_ == CHAN_TOOL || channel_ == CHAN_THINK);
+        if (!is_full_vocab && cfg_.require_full_mthr && cfg_.mthr_delta > 0.0f && !is_passthrough)
             return (last_status_ = STATUS_UNSUPPORTED_SUBSET_MTHR);
 
         const uint32_t rem_after = remaining_ - 1u;
-        if (is_tool) stats_.tool_steps++;
+        if (channel_ == CHAN_TOOL) stats_.tool_steps++;
         fill_session_mask(rem_after);
 
         const uint64_t* mask = mask_buf_.data();
@@ -358,12 +377,12 @@ public:
                     if (v > max_valid) max_valid = v;
                 }
             } else {
-                if (!is_tool && (nb[w] & bit) && std::isfinite(v) && v > max_forbid) max_forbid = v;
+                if (!is_passthrough && (nb[w] & bit) && std::isfinite(v) && v > max_forbid) max_forbid = v;
                 set_logit(elems[i], ninf);
             }
         }
         if (finite_valid == 0) return (last_status_ = STATUS_EMPTY_SUPPORT);
-        if (!is_tool && is_full_vocab && max_forbid > max_valid) {
+        if (!is_passthrough && is_full_vocab && max_forbid > max_valid) {
             stats_.forbid_top1_blocked++;
             if (cfg_.mthr_delta > 0.0f && dfa_state_ < pol_->dfa.num_roots &&
                 max_forbid > max_valid + cfg_.mthr_margin) {
@@ -397,8 +416,17 @@ public:
             remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
         }
+        if (channel_ == CHAN_THINK) {
+            if (tok == cfg_.think_tokens.close_id) { channel_ = CHAN_VIS; dfa_state_ = 0; }
+            remaining_ = rem_after;
+            return (last_status_ = STATUS_OK);
+        }
         if (cfg_.tool_tokens.enabled && tok == cfg_.tool_tokens.open_id) {
             channel_ = CHAN_TOOL; dfa_state_ = 0; remaining_ = rem_after;
+            return (last_status_ = STATUS_OK);
+        }
+        if (cfg_.think_tokens.enabled && tok == cfg_.think_tokens.open_id) {
+            channel_ = CHAN_THINK; dfa_state_ = 0; remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
         }
         if (pol_->is_eos_flag[tok]) {
@@ -418,9 +446,53 @@ public:
     }
 
 private:
+    void rebuild_channel_bitsets() {
+        auto validate_pair = [&](ToolTokens& p) {
+            if (!p.enabled) return;
+            if (p.open_id >= pol_->vocab_size || p.close_id >= pol_->vocab_size ||
+                p.open_id == p.close_id || pol_->is_eos_flag[p.open_id] || pol_->is_eos_flag[p.close_id]) {
+                p = ToolTokens{};
+            }
+        };
+        validate_pair(cfg_.tool_tokens);
+        validate_pair(cfg_.think_tokens);
+        if (cfg_.tool_tokens.enabled && cfg_.think_tokens.enabled) {
+            if (cfg_.think_tokens.open_id == cfg_.tool_tokens.open_id ||
+                cfg_.think_tokens.open_id == cfg_.tool_tokens.close_id ||
+                cfg_.think_tokens.close_id == cfg_.tool_tokens.open_id ||
+                cfg_.think_tokens.close_id == cfg_.tool_tokens.close_id) {
+                cfg_.think_tokens = ToolTokens{};
+            }
+        }
+        auto tb = std::make_shared<std::vector<uint64_t>>(pol_->bit_words, 0ULL);
+        if (cfg_.tool_tokens.enabled) {
+            *tb = pol_->normal_byte_bits;
+            for (uint32_t tid : cfg_.extra_allow) (*tb)[tid >> 6] |= 1ULL << (tid & 63u);
+            (*tb)[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
+            for (uint32_t eid : pol_->eos_ids) (*tb)[eid >> 6] &= ~(1ULL << (eid & 63u));
+            (*tb)[cfg_.tool_tokens.open_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.open_id & 63u));
+        }
+        tool_allowed_bits_ = std::move(tb);
+
+        auto th = std::make_shared<std::vector<uint64_t>>(pol_->bit_words, 0ULL);
+        if (cfg_.think_tokens.enabled) {
+            *th = pol_->normal_byte_bits;
+            for (uint32_t tid : cfg_.extra_allow) (*th)[tid >> 6] |= 1ULL << (tid & 63u);
+            (*th)[cfg_.think_tokens.close_id >> 6] |= 1ULL << (cfg_.think_tokens.close_id & 63u);
+            for (uint32_t eid : pol_->eos_ids) (*th)[eid >> 6] &= ~(1ULL << (eid & 63u));
+            (*th)[cfg_.think_tokens.open_id >> 6] &= ~(1ULL << (cfg_.think_tokens.open_id & 63u));
+            if (cfg_.tool_tokens.enabled) {
+                (*th)[cfg_.tool_tokens.open_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.open_id & 63u));
+                (*th)[cfg_.tool_tokens.close_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.close_id & 63u));
+            }
+        }
+        think_allowed_bits_ = std::move(th);
+    }
+
     std::shared_ptr<const CompiledPolicy> pol_;
     SessionConfig cfg_;
     std::shared_ptr<const std::vector<uint64_t>> tool_allowed_bits_;
+    std::shared_ptr<const std::vector<uint64_t>> think_allowed_bits_;
     std::vector<uint64_t> mask_buf_;
     uint16_t dfa_state_ = 0;
     uint8_t  channel_   = CHAN_VIS;

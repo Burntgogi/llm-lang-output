@@ -30,6 +30,7 @@ import pytest
 import torch
 
 from llm_lang_output import (
+    CHAN_THINK,
     CHAN_TOOL,
     CHAN_VIS,
     NativePolicySession,
@@ -700,6 +701,70 @@ def test_routing_invariants_wrappers_negations_media_and_tools():
     msgs_pres = [{"role": "user", "content": '원문 그대로 유지해줘: "東京"'}]
     plan = resolve_language_plan({"language_policy": {"mode": "auto", "preserve": []}}, msgs_pres, operator_enabled=True, engine_certified=True)
     assert plan.preserve_literals == ()
+
+    # 5. Real-world regression (KSAT chinese1-28 & classical-chinese1-03): unquoted Han (>=4) alongside Hangul -> ko-cjk!
+    msgs_zh_exam = [{
+        "role": "user",
+        "content": "28. 문장 표현이 옳은 것만을 고른 것은?\na. 他一点儿也没喝水。\nb. 我们再等他一点儿吧。\nc. 我一点儿都不讨厌他。\nd. 只有那么一点儿, 够用吗?",
+    }]
+    p_zh_exam = resolve_language_plan({}, msgs_zh_exam, operator_enabled=True, engine_certified=True, available_profiles=frozenset(("ko", "ko-cjk")))
+    assert p_zh_exam.profile == "ko-cjk" and p_zh_exam.use_mthr is False
+
+    # 6. Real-world regression (fcd406db pos 4730-4742): pure Korean follow-up after tool_result containing kanji `A=原史 B=原始 C=原源 D=原古` -> ko-cjk!
+    msgs_tool_kanji = [
+        {"role": "user", "content": "계속 진행해줘"},
+        {"role": "assistant", "content": "후보를 확인합니다."},
+        {"role": "tool", "content": "A=原史\r\nB=原始\r\nC=原源\r\nD=原古\r\n"},
+        {"role": "user", "content": "왜 멈췄어? 이유 해결해서 계속 진행해봐."},
+    ]
+    p_tool_kanji = resolve_language_plan(
+        {}, msgs_tool_kanji, operator_enabled=True, engine_certified=True,
+        tools_present=True, available_profiles=frozenset(("ko", "ko-cjk")),
+    )
+    assert p_tool_kanji.profile == "ko-cjk" and p_tool_kanji.use_mthr is False
+
+    # 7. Korean + Arabic text abstains (never bans Arabic on an Arabic prompt!)
+    msgs_arab = [{"role": "user", "content": "다음 아랍어 문장의 뜻을 설명해줘: هَذَا نَهْرٌ جَمِيلٌ"}]
+    p_arab = resolve_language_plan({}, msgs_arab, operator_enabled=True, engine_certified=True, available_profiles=frozenset(("ko", "ko-cjk")))
+    assert p_arab.mode == "off" and p_arab.header_value == "off/multilingual"
+
+
+def test_chan_think_prevents_kanji_rewrite_loop_while_protecting_visible_output():
+    """Regression for fcd406db: inside <think>...</think>, Han/Kana are allowed & MTHR is suppressed;
+    once </think> closes, visible output enforces strict `ko` (0 Han) + MTHR."""
+    toks = [
+        b"<|im_end|>", b"<think>", b"</think>", b"<tool_call>", b"</tool_call>",
+        b"total", "원시".encode(), "原始".encode(), "原史".encode(),
+    ]
+    vp = VocabPack.from_raw(toks, [3, 3, 3, 3, 3, 1, 1, 1, 1], [0], {0: "<|im_end|>", 1: "<think>", 2: "</think>", 3: "<tool_call>", 4: "</tool_call>"})
+    eng = PolicyEngine("ko", vp)
+    sess = NativePolicySession(eng, max_tokens=5, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
+    sess.configure_think(1, 2, start_in_think=True)
+    assert sess.state()[:3] == (0, CHAN_THINK, 5)
+
+    # Inside CHAN_THINK: Han '原始' (7) & '原史' (8) allowed with NO MTHR rewrite to '원시' (6), EOS (0) & tool_open (3) blocked
+    logits = np.full(eng.vocab_size, -5.0, dtype=np.float32)
+    logits[7] = 12.0  # '原始'
+    logits[6] = 4.0   # '원시'
+    st, masked = sess.apply_dense_f32(logits)
+    assert st == STATUS_OK
+    assert masked[7] == pytest.approx(12.0)
+    assert masked[6] == pytest.approx(4.0)  # MTHR NOT triggered in CHAN_THINK!
+    assert np.isneginf(masked[0]) and np.isneginf(masked[1]) and np.isneginf(masked[3])
+
+    assert sess.accept_token(7) == STATUS_OK  # Emit '原始' in <think>
+    assert sess.accept_token(2) == STATUS_OK  # Emit </think> -> back to CHAN_VIS!
+    assert sess.state()[:3] == (0, CHAN_VIS, 3)
+
+    # In CHAN_VIS after </think>: Han '原始' (7) is strictly banned & MTHR boosts Hangul '원시' (6)!
+    logits2 = np.full(eng.vocab_size, -5.0, dtype=np.float32)
+    logits2[7] = 12.0
+    logits2[5] = 4.2
+    logits2[6] = 3.5
+    st2, masked2 = sess.apply_dense_f32(logits2)
+    assert st2 == STATUS_OK
+    assert np.isneginf(masked2[7])
+    assert masked2[6] == pytest.approx(5.5)
 
 
 # ---------------------------------------------------------------------------

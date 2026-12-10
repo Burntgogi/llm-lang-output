@@ -19,7 +19,7 @@ INVALID_STATE, DIST_INF = 0xFFFF, 0xFFFF
 (STATUS_OK, STATUS_EMPTY_SUPPORT, STATUS_NON_FINITE, STATUS_INVALID_STATE,
  STATUS_BUDGET_EXCEEDED, STATUS_REJECTED_COMMIT, STATUS_INVALID_FORMAT,
  STATUS_UNSUPPORTED_SUBSET_MTHR) = range(8)
-CHAN_VIS, CHAN_TOOL = 0, 1
+CHAN_VIS, CHAN_TOOL, CHAN_THINK = 0, 1, 2
 NO_TOOL_TOKEN = 0xFFFFFFFF
 
 _EXT = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
@@ -70,6 +70,7 @@ def _get_lib() -> C.CDLL:
             "q4lp_verify_all_codepoints": ([C.c_void_p, u8p], C.c_uint64),
             "lp_session_create": ([C.c_void_p, C.c_uint32, C.c_float, C.c_float, C.c_uint32, C.c_uint32, u32p, C.c_uint32], C.c_void_p),
             "lp_session_clone": ([C.c_void_p], C.c_void_p),
+            "lp_session_set_think_tokens": ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_int32], None),
             "lp_session_reset": ([C.c_void_p, C.c_uint32], None),
             "lp_session_free": ([C.c_void_p], None),
             "lp_session_apply_dense_f32": ([C.c_void_p, f32p, C.c_uint32], C.c_int32),
@@ -379,6 +380,9 @@ class NativePolicySession:
         if not h:
             raise RuntimeError("lp_session_clone failed")
         return NativePolicySession(self.engine, _handle=h)
+
+    def configure_think(self, think_open_id: int, think_close_id: int, *, start_in_think: bool = False) -> None:
+        self._lib.lp_session_set_think_tokens(self._sh, int(think_open_id), int(think_close_id), 1 if start_in_think else 0)
 
     def reset(self, max_tokens: int) -> None:
         _check_u32_budget(max_tokens, "max_tokens")

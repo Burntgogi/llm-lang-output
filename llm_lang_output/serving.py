@@ -30,8 +30,13 @@ _QUOTED_RE = re.compile(r'"([^"\n]{1,64})"|\'([^\'\n]{1,64})\'|‘([^’\n]{1,64
 _PRESERVE_RE = re.compile(r"그대로|원문\s*그대로|보존|유지|변경하지\s*말|원래\s*(?:단어|표현|표기|글자)|인용|keep\s+verbatim|preserve\s+exact|quote\s+(?:the\s+)?original", re.I)
 _MULTI_RE = re.compile(r"한영\s*병렬|병렬\s*표|bilingual\s+table|side-by-side\s+translation", re.I)
 _SCRIPTS = {k: re.compile(p) for k, p in (
-    ("hang", r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]"), ("han", r"[\u3400-\u9FFF\uF900-\uFAFF\U00020000-\U0003347F]"),
-    ("kana", r"[\u3040-\u30FF]"), ("cyrl", r"[\u0400-\u052F]"), ("latn", r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]"),
+    ("hang", r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]"),
+    ("han", r"[\u3400-\u9FFF\uF900-\uFAFF\U00020000-\U0003347F]"),
+    ("kana", r"[\u3040-\u30FF]"),
+    ("cyrl", r"[\u0400-\u052F]"),
+    ("arab", r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]"),
+    ("other", r"[\u0590-\u05FF\u0900-\u097F\u0E00-\u0E7F]"),
+    ("latn", r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]"),
 )}
 
 _KO_VERB = r"(?:로만|만으로|로|만)\s*(?:답|대답|써|쓰|작성|번역|설명|요약|출력"
@@ -220,6 +225,37 @@ def strip_excluded_spans(text: str, protected_literals: tuple[str, ...] = ()) ->
     for lit in sorted(protected_literals, key=len, reverse=True):
         if lit: s = s.replace(lit, " ")
     return s
+
+
+def _recent_tool_result_texts(messages: list[dict], *, window: int = 8, max_items: int = 4, max_chars: int = 16384) -> list[str]:
+    """Extract text from recent tool outputs (OpenAI role=tool, Anthropic tool_result, Responses function_call_output)."""
+    out: list[str] = []
+    for m in reversed(messages[-window:]):
+        if len(out) >= max_items:
+            break
+        role = m.get("role")
+        mtype = m.get("type")
+        if role == "tool" or mtype in ("tool_result", "function_call_output"):
+            raw = m.get("content") if "content" in m else m.get("output")
+            if isinstance(raw, str) and raw:
+                out.append(raw[:max_chars])
+            elif isinstance(raw, list):
+                parts = [p.get("text", "") for p in raw if isinstance(p, dict) and isinstance(p.get("text"), str)]
+                if parts:
+                    out.append("\n".join(parts)[:max_chars])
+        elif isinstance(m.get("content"), list):
+            for p in reversed(m["content"]):
+                if len(out) >= max_items:
+                    break
+                if isinstance(p, dict) and p.get("type") in ("tool_result", "function_call_output"):
+                    raw = p.get("content") if "content" in p else p.get("output")
+                    if isinstance(raw, str) and raw:
+                        out.append(raw[:max_chars])
+                    elif isinstance(raw, list):
+                        parts = [c.get("text", "") for c in raw if isinstance(c, dict) and isinstance(c.get("text"), str)]
+                        if parts:
+                            out.append("\n".join(parts)[:max_chars])
+    return out
 
 
 def _content_text(v: object) -> str | None:
@@ -442,6 +478,8 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
     cur_cnt = _script_counts(cur_cleaned)
     cur_has_non_latn = (
         cur_cnt["hang"] >= 2 or cur_cnt["kana"] >= 2 or cur_cnt["cyrl"] >= 2
+        or cur_cnt["arab"] >= 2 or cur_cnt["other"] >= 2
+        or cur_cnt["han"] >= 4
         or (cur_cnt["han"] >= 2 and cur_cnt["hang"] == 0 and cur_cnt["kana"] == 0)
     )
 
@@ -458,7 +496,10 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
         if cnt["hang"] >= 2: turn_scripts.append("hang")
         if cnt["kana"] >= 2: turn_scripts.append("kana")
         if cnt["cyrl"] >= 2: turn_scripts.append("cyrl")
-        if cnt["han"] >= 2 and cnt["hang"] == 0 and cnt["kana"] == 0: turn_scripts.append("han")
+        if cnt["arab"] >= 2: turn_scripts.append("arab")
+        if cnt["other"] >= 2: turn_scripts.append("other")
+        if cnt["kana"] == 0 and (cnt["han"] >= 4 or (cnt["han"] >= 2 and cnt["hang"] == 0)):
+            turn_scripts.append("han")
         if turn_scripts:
             non_latn_turn_scripts.append(set(turn_scripts))
             governing_script = turn_scripts[0] if len(turn_scripts) == 1 else "multi"
@@ -471,6 +512,17 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
                 prior_directive = d_turn
 
     seen_non_latn: set[str] = set().union(*non_latn_turn_scripts[-2:]) if non_latn_turn_scripts else set()
+    # Active tool-output script awareness: if recent tool results (e.g. inspecting ja.js or verifying
+    # kanji codepoints `A=原史 B=原始`) carry substantial CJK/foreign script while the human prompt is Korean,
+    # upgrade `seen_non_latn` so `ko` never blinds the model into a kanji-rewriting verification loop.
+    if seen_non_latn == {"hang"}:
+        for t_txt in _recent_tool_result_texts(messages):
+            t_cnt = _script_counts(t_txt)
+            if t_cnt["kana"] >= 2: seen_non_latn.add("kana")
+            if t_cnt["han"] >= 4: seen_non_latn.add("han")
+            if t_cnt["cyrl"] >= 4: seen_non_latn.add("cyrl")
+            if t_cnt["arab"] >= 4: seen_non_latn.add("arab")
+            if t_cnt["other"] >= 4: seen_non_latn.add("other")
     scripts_seen_t = tuple(sorted(seen_non_latn))
 
     target, reason = auth, ("authoritative" if auth else "")

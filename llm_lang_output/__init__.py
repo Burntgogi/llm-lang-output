@@ -1,5 +1,6 @@
 """llm-lang-output: Multi-engine zero-cross-script-leak output policy."""
 from .engine import (
+    CHAN_THINK,
     CHAN_TOOL,
     CHAN_VIS,
     NO_TOOL_TOKEN,
@@ -25,7 +26,7 @@ from .ucd import PROFILES, UCD_VERSION, reference_allowed_bytes
 
 __version__ = "0.1.0"
 __all__ = [
-    "CHAN_TOOL", "CHAN_VIS", "NO_TOOL_TOKEN", "NativePolicySession", "OperatorTableRegistry",
+    "CHAN_THINK", "CHAN_TOOL", "CHAN_VIS", "NO_TOOL_TOKEN", "NativePolicySession", "OperatorTableRegistry",
     "PROFILES", "PolicyEngine", "PolicySession", "QualifiedVocab", "RequestPolicyPlan",
     "STATUS_BUDGET_EXCEEDED", "STATUS_EMPTY_SUPPORT", "STATUS_INVALID_FORMAT",
     "STATUS_INVALID_STATE", "STATUS_NON_FINITE", "STATUS_OK", "STATUS_REJECTED_COMMIT",
