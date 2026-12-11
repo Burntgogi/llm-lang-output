@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from .manifest import OperatorTableRegistry, compile_profile_bundle
@@ -56,6 +57,10 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         mthr_delta=args.mthr,
         mthr_margin=args.margin,
         sglang_processor_str=sglang_str,
+        client_api_key=args.client_api_key,
+        max_request_bytes=args.max_request_bytes,
+        request_timeout_s=args.request_timeout_s,
+        max_concurrent_requests=args.max_concurrent_requests,
     )
     srv = create_proxy_server(args.host, args.port, cfg)
     print(f"llm-lang-output proxy listening on http://{args.host}:{args.port} -> {args.backend} ({args.upstream})", flush=True)
@@ -98,6 +103,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--default-profile", type=str, default=None)
     p.add_argument("--mthr", type=float, default=2.0)
     p.add_argument("--margin", type=float, default=0.5)
+    p.add_argument("--client-api-key", default=os.environ.get("LLM_LANG_OUTPUT_CLIENT_API_KEY"),
+                   help="Bearer token for client requests (defaults to LLM_LANG_OUTPUT_CLIENT_API_KEY)")
+    p.add_argument("--max-request-bytes", type=int, default=ProxyConfig.max_request_bytes,
+                   help="Maximum incoming request body size in bytes (default: %(default)s)")
+    p.add_argument("--request-timeout-s", type=float, default=ProxyConfig.request_timeout_s,
+                   help="Client socket timeout in seconds (default: %(default)s)")
+    p.add_argument("--max-concurrent-requests", type=int, default=ProxyConfig.max_concurrent_requests,
+                   help="Maximum simultaneous client connections (default: %(default)s)")
     p.set_defaults(func=_cmd_proxy)
 
     args = ap.parse_args(argv)

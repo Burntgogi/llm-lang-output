@@ -11,9 +11,14 @@ Owns:
 from __future__ import annotations
 import copy
 from dataclasses import dataclass
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
+import re
+import socket
+import threading
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -24,6 +29,7 @@ from .serving import RequestPolicyPlan, append_routing_telemetry, evaluate_langu
 
 _ALLOWED_GET_PATHS = frozenset(("/v1/models", "/health"))
 _ALLOWED_POST_PATHS = frozenset(("/v1/chat/completions",))
+_REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
 
 
 @dataclass(frozen=True)
@@ -43,6 +49,10 @@ class ProxyConfig:
     think_min_vis_reserve: int = 0
     think_allow_tool: bool = False
     think_allow_eos: bool = False
+    client_api_key: str | None = None
+    max_request_bytes: int = 2 * 1024 * 1024
+    request_timeout_s: float = 30.0
+    max_concurrent_requests: int = 32
 
 
 def _normalize_route(raw_path: str) -> str | None:
@@ -255,14 +265,121 @@ def _iter_sse_events(stream: Any):
         yield other_lines, "\n".join(data_lines) if data_lines else None
 
 
+class _UpstreamRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, authenticated: bool) -> None:
+        self.authenticated = authenticated
+
+    @staticmethod
+    def _origin(url: str) -> tuple[str, str | None, int | None]:
+        parsed = urllib.parse.urlsplit(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        port = parsed.port
+        return parsed.scheme, parsed.hostname, port if port is not None else default_port
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.authenticated:
+            return None
+        try:
+            same_origin = self._origin(req.full_url) == self._origin(newurl)
+        except ValueError:
+            return None
+        if not same_origin:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _RequestBodyError(ValueError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTPServer:
+    client_key = cfg.client_api_key.encode("utf-8") if cfg.client_api_key else b""
+    if host not in ("127.0.0.1", "localhost", "::1") and not client_key:
+        raise ValueError("client_api_key is required for a non-loopback bind")
+    if cfg.max_request_bytes <= 0 or cfg.max_concurrent_requests <= 0:
+        raise ValueError("max_request_bytes and max_concurrent_requests must be positive")
+    if not math.isfinite(cfg.request_timeout_s) or cfg.request_timeout_s <= 0:
+        raise ValueError("request_timeout_s must be positive and finite")
+
     upstream_base = cfg.upstream_url.rstrip("/")
+    opener = urllib.request.build_opener(_UpstreamRedirectHandler(bool(cfg.api_key)))
+    slots = threading.BoundedSemaphore(cfg.max_concurrent_requests)
+
+    class ProxyServer(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        def process_request(self, request, client_address) -> None:
+            # Reserve capacity before spawning a worker, including while it reads headers.
+            if not slots.acquire(blocking=False):
+                try:
+                    request.setblocking(False)
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Connection: close\r\nContent-Length: 0\r\n\r\n"
+                    )
+                except OSError:
+                    pass
+                finally:
+                    self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address) -> None:
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                slots.release()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(cfg.request_timeout_s)
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
+
+        def handle_one_request(self) -> None:
+            self.requestline = ""
+            self.request_version = self.default_request_version
+            self.command = None
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.request_version = "HTTP/1.0"
+                    self.send_error(414)
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if not self.parse_request():
+                    return
+            except TimeoutError:
+                if self.request_version == self.default_request_version:
+                    self.request_version = "HTTP/1.0"
+                self._reject(408, "request timed out")
+                return
+
+            method = getattr(self, "do_" + self.command, None)
+            if method is None:
+                self.send_error(501, "Unsupported method (%r)" % self.command)
+                return
+            try:
+                method()
+                self.wfile.flush()
+            except TimeoutError:
+                self.close_connection = True
+
+        def handle_expect_100(self) -> bool:
+            # Defer the interim response until authentication and framing checks pass.
+            return True
 
         def _send_json(self, code: int, obj: dict[str, Any], headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -274,16 +391,113 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
             self.end_headers()
             self.wfile.write(raw)
 
-        def do_GET(self) -> None:
+        def _reject(self, code: int, message: str, headers: dict[str, str] | None = None) -> None:
+            self.close_connection = True
+            self._send_json(code, {"error": {"message": message}}, {"Connection": "close", **(headers or {})})
+
+        def _read_exact(self, length: int) -> bytes:
+            data = self.rfile.read(length)
+            if len(data) != length:
+                raise _RequestBodyError(400, "incomplete request body")
+            return data
+
+        def _read_chunked_body(self) -> bytes:
+            body = bytearray()
+            while True:
+                line = self.rfile.readline(8192)
+                size = line[:-2].split(b";", 1)[0]
+                if not line.endswith(b"\r\n") or not re.fullmatch(rb"[0-9a-fA-F]+", size):
+                    raise _RequestBodyError(400, "invalid chunk size")
+                length = int(size, 16)
+                if length > cfg.max_request_bytes - len(body):
+                    raise _RequestBodyError(413, "request body too large")
+                if length == 0:
+                    break
+                body.extend(self._read_exact(length))
+                if self._read_exact(2) != b"\r\n":
+                    raise _RequestBodyError(400, "invalid chunk terminator")
+
+            # Consume the trailers within a fixed budget before reusing the connection.
+            remaining = 8192
+            while remaining:
+                line = self.rfile.readline(remaining)
+                if line == b"\r\n":
+                    return bytes(body)
+                if not line.endswith(b"\r\n") or b":" not in line:
+                    break
+                remaining -= len(line)
+            raise _RequestBodyError(400, "invalid chunk trailers")
+
+        def _read_body(self) -> bytes:
+            encodings = self.headers.get_all("Transfer-Encoding", [])
+            lengths = self.headers.get_all("Content-Length", [])
+            length = 0
+            if encodings:
+                if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+                    raise _RequestBodyError(400, "invalid request transfer encoding")
+                if self.request_version < "HTTP/1.1":
+                    raise _RequestBodyError(400, "chunked requests require HTTP/1.1")
+            elif lengths:
+                value = lengths[0].strip(" \t")
+                if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", value):
+                    raise _RequestBodyError(400, "invalid Content-Length")
+                value = value.lstrip("0") or "0"
+                # Bound the integer conversion as well as the subsequent read.
+                if len(value) > len(str(cfg.max_request_bytes)):
+                    raise _RequestBodyError(413, "request body too large")
+                length = int(value)
+                if length > cfg.max_request_bytes:
+                    raise _RequestBodyError(413, "request body too large")
+
+            if self.request_version >= "HTTP/1.1" and self.headers.get("Expect", "").lower() == "100-continue":
+                super().handle_expect_100()
+            if encodings:
+                return self._read_chunked_body()
+            return self._read_exact(length)
+
+        def _admit(self, allowed_routes: frozenset[str]) -> tuple[str, bytes] | None:
             route = _normalize_route(self.path)
-            if route not in _ALLOWED_GET_PATHS:
-                self._send_json(404, {"error": {"message": f"route not allowed: {self.path}"}})
+            if route is None or route not in allowed_routes:
+                self._reject(404, f"route not allowed: {self.path}")
+                return None
+            if client_key and route != "/health":
+                headers = self.headers.get_all("Authorization", [])
+                scheme, _, token = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
+                if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(" \t").encode("utf-8"), client_key):
+                    self._reject(401, "invalid or missing bearer token", {"WWW-Authenticate": "Bearer"})
+                    return None
+            try:
+                return route, self._read_body()
+            except _RequestBodyError as e:
+                self._reject(e.status, str(e))
+            except TimeoutError:
+                self._reject(408, "request timed out")
+            return None
+
+        def _send_upstream_error(self, error: urllib.error.HTTPError, headers: dict[str, str]) -> None:
+            with error:
+                if error.code in _REDIRECT_STATUSES:
+                    self._send_json(502, {"error": {"message": "upstream redirect blocked"}}, headers)
+                    return
+                data = error.read()
+                self.send_response(error.code)
+                self.send_header("Content-Type", error.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(data)))
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            request = self._admit(_ALLOWED_GET_PATHS)
+            if request is None:
                 return
+            route, _ = request
             req = urllib.request.Request(upstream_base + route, method="GET")
             if cfg.api_key:
-                req.add_header("Authorization", f"Bearer {cfg.api_key}")
+                req.add_unredirected_header("Authorization", f"Bearer {cfg.api_key}")
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with opener.open(req, timeout=30) as resp:
                     data = resp.read()
                     self.send_response(resp.status)
                     self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
@@ -291,19 +505,13 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                     self.end_headers()
                     self.wfile.write(data)
             except urllib.error.HTTPError as e:
-                err_data = e.read()
-                self.send_response(e.code)
-                self.send_header("Content-Length", str(len(err_data)))
-                self.end_headers()
-                self.wfile.write(err_data)
+                self._send_upstream_error(e, {})
 
         def do_POST(self) -> None:
-            route = _normalize_route(self.path)
-            if route not in _ALLOWED_POST_PATHS:
-                self._send_json(404, {"error": {"message": f"route not allowed: {self.path}"}})
+            request = self._admit(_ALLOWED_POST_PATHS)
+            if request is None:
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_in = self.rfile.read(length)
+            route, raw_in = request
             try:
                 body = json.loads(raw_in.decode("utf-8"))
             except Exception as e:
@@ -324,18 +532,12 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                 headers={"Content-Type": "application/json"},
             )
             if cfg.api_key:
-                req.add_header("Authorization", f"Bearer {cfg.api_key}")
+                req.add_unredirected_header("Authorization", f"Bearer {cfg.api_key}")
 
             try:
-                resp = urllib.request.urlopen(req, timeout=300)
+                resp = opener.open(req, timeout=300)
             except urllib.error.HTTPError as e:
-                err_raw = e.read()
-                self.send_response(e.code)
-                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
-                self.send_header("X-Lang-Policy", plan.header_value)
-                self.send_header("Content-Length", str(len(err_raw)))
-                self.end_headers()
-                self.wfile.write(err_raw)
+                self._send_upstream_error(e, {"X-Lang-Policy": plan.header_value})
                 return
 
             with resp:
@@ -440,4 +642,4 @@ def create_proxy_server(host: str, port: int, cfg: ProxyConfig) -> ThreadingHTTP
                 except VisibleStreamViolation as e:
                     emit_error(str(e))
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return ProxyServer((host, port), Handler)
