@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-lang-output"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multi-engine zero-cross-script-leak output policy (UCD 17.0 byte DFA, Margin-Aware MTHR, CH_TOOL, Script Lattice) for llama.cpp, vLLM V1, SGLang, and Strata"
 readme = "README.md"
 license = { file = "LICENSE" }

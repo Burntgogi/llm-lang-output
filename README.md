@@ -2,16 +2,16 @@
 
 <h1 align="center">llm-lang-output</h1>
 
-<p align="center">Engine-agnostic zero-cross-script-leak output policy for <strong>llama.cpp</strong>, <strong>vLLM V1</strong>, <strong>SGLang</strong>, and <strong>Strata</strong>. Uses a UCD 17.0.0 UTF-8 byte-level DFA (<code>Q4LP v4</code>), AVX2/L1-bitset <code>PolicySession</code>, <strong>Margin-Aware MTHR</strong>, <strong>Phase 2 <code>CH_TOOL</code></strong> channel separation, and <strong>Script Lattice (<code>Invariant U</code>)</strong> routing across 16 profiles with zero weight changes.</p>
+<p align="center">Engine-agnostic zero-cross-script-leak output policy for <strong>llama.cpp</strong>, <strong>vLLM V1</strong>, <strong>SGLang</strong>, and <strong>Strata</strong>. Uses a UCD 17.0.0 UTF-8 byte-level DFA (<code>Q4LP v4</code> / <code>q4lp-profile-v4</code>), AVX2/L1-bitset <code>PolicySession</code>, <strong>Margin-Aware MTHR</strong>, <strong><code>CHAN_THINK</code> &amp; <code>CH_TOOL</code></strong> channel separation, and <strong>Script Lattice (<code>Invariant U</code>)</strong> routing across 16 profiles with zero weight changes.</p>
 
 <p align="center">
   <a href="https://github.com/Burntgogi/llm-lang-output/actions/workflows/ci.yml"><img src="https://github.com/Burntgogi/llm-lang-output/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0%20pre--release-orange" alt="v0.1.0 Pre-release"></a>
+  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0%20pre--release-orange" alt="v0.2.0 Pre-release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.1.0"><strong>v0.1.0 Pre-release</strong></a> ·
+  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.0"><strong>v0.2.0 Pre-release</strong></a> ·
   <a href="docs/engine-support.md">Engine Support &amp; Verification</a> ·
   <a href="https://github.com/Burntgogi/qwen4-35B-lang-output">Strata Production Repo (Qwen4)</a> ·
   <a href="https://github.com/Burntgogi/qwen38-fn-ko-output">Strata Repo (Qwen 3.8)</a>
@@ -24,15 +24,16 @@
 > - **`vLLM V1` and `SGLang` adapters have ONLY undergone small-model smoke testing (`Qwen/Qwen2.5-0.5B-Instruct` on CPU). They have NOT been verified in production workloads or on CUDA GPUs.**
 > - **Community testing, GPU benchmarks, bug reports, and PRs for `vLLM V1`, `SGLang`, `llama.cpp` CUDA, `Project Maya`, and `NInfer` are very welcome!** See [docs/engine-support.md](docs/engine-support.md).
 
-## Key Highlights (`v0.1.0` Pre-release)
+## Key Highlights (`v0.2.0` Pre-release)
 
 | Area | Measured Result / Guarantee |
 | --- | --- |
-| **`llama.cpp` Live CPU E2E** | `llama.cpp` b9896 (`56e49d9a`, `Qwen2.5-3B-Instruct Q4_K_M`): adversarial baseline **4 Han** → protected `ko` **0**, concurrent `ko`+`ru` **0**, SSE streaming **0**; speculative mode fails closed |
+| **`q4lp-profile-v4` Non-ASCII Latin Block** | Non-Latin primary profiles (`ko`, `ko-cjk`, `ja`, `zh-*`, `ru`, `uk`, `sr-Cyrl`) block all 1,440 non-ASCII `Latn` codepoints (`cụ`, `nhóm`, `görün`, `Đ`, `café`, fullwidth Latin) while preserving ASCII 52 letters &amp; `Zyyy` symbols (`° × —`). Requires `.q4lp` table recompile. |
+| **`CHAN_THINK` &amp; Protected `CH_TOOL`** | Simplified `<think>…</think>` pass-through (UTF-8 boundary guard, MTHR suppressed) + unified forward per-turn channel detection (stale prior-turn isolation, forced `<tool_call>`) + opt-in `tool_policy="ascii_plus_target"` for Korean tool-body protection across C++, `llama.cpp`, `vLLM V1`, `SGLang`, and proxy |
+| **`llama.cpp` Live CPU E2E** | `llama.cpp` b9896 (`56e49d9a`, `Qwen2.5-3B-Instruct Q4_K_M`): adversarial baseline **4 Han** → protected `ko` **0**, concurrent `ko`+`ru` **0**, SSE streaming **0**; speculative mode fails closed; atomic V1→V2 patcher upgrade |
 | **Core &amp; Adapter Speed (152K vocab, CPU)** | Native AVX2/L1-bitset `PolicySession::apply_dense_f32` **0.075 ms/step** (42× speedup) · `VisibleStreamGuard` (10 KB) **0.052 ms** (49× / 100×+ verify) · `SGLang` O(1) incremental checkpoint **0.0115 ms/step** at `len=2048+` (202× speedup) |
-| **Phase 2 `CH_TOOL` &amp; MTHR** | `<tool_call>…</tool_call>` pass-through (`EOS` &amp; nested open blocked, forced close at `rem=1`, MTHR suppressed in `CH_TOOL`); fp16/fp32 MTHR overflow-clamped &amp; normal/byte-scoped identically across C++, `vLLM V1`, and `SGLang` |
-| **Security &amp; Integrity** | Byte-exact `Q4LP v4` parity with `qwen4-35B-lang-output v0.3.0`; fail-closed structural deserializer; FIPS 180-4 SHA-256 `manifest.json` verification on both Python and C++ `llama.cpp`; strict proxy route allowlist + multi-line per-choice SSE validation |
-| **Automated Suite** | `pytest` **43 passed** — Hypothesis property tests, differential parity (Native / Scalar Oracle / `vLLM V1` / `SGLang`), C++17 &amp; C++20 `llama_sampler_i` harness, isolated non-editable wheel install outside checkout |
+| **Security &amp; Integrity** | Byte-exact `Q4LP v4` parity with `qwen4-35B-lang-output v0.4.0`; hardened proxy client auth, body/concurrency limits, and redirect boundary; FIPS 180-4 SHA-256 `manifest.json` verification; fail-closed `sealed` + forbidden `preserve` admission; strict ROOT→ROOT `extra_allow` &amp; float32 MTHR saturation |
+| **Automated Suite** | `pytest` **77 passed** — Hypothesis property tests, 31 proxy security tests, differential parity (Native / Scalar Oracle / `vLLM V1` / `SGLang`), C++17 &amp; C++20 `llama_sampler_i` harness, isolated non-editable wheel install outside checkout |
 
 ## Engine Support &amp; Verification Matrix
 
@@ -42,7 +43,7 @@
 | **`llama.cpp`** | `llama_sampler_i` + atomic `llama-server` patcher + optional proxy | **CPU Live E2E Verified** | Verified on `llama.cpp` b9896 (`56e49d9a`, `Qwen2.5-3B-Instruct Q4_K_M`). Zero-dependency C++17 SHA-256 manifest check. CUDA build verification open for community testing. |
 | **`vLLM V1`** | Official `vllm.logits_processors` entry point (`pip install .`) | **Smoke-Tested Only (CPU)** | Auto-discovered on `vLLM 0.24.0+cpu` (`Qwen/Qwen2.5-0.5B-Instruct`, mixed `ko`/`ru` batch) + HF logit-loop (`8 Han → 0`). Implements `removed → added → moved` batch updates &amp; rollback detection. **GPU testing &amp; PRs welcome.** |
 | **`SGLang`** | `CustomLogitProcessor` (O(1) checkpoint via `__req__.output_ids` + `complete_only` fallback) | **Smoke-Tested Only (CPU)** | `dill` round-trip &amp; `__req__.output_ids` verified on `SGLang 1.0.0` + HF logit-loop (`8/6 Han → 0`). Live GPU server smoke pending idle CUDA GPU. **GPU testing &amp; PRs welcome.** |
-| **`Strata`** | Dedicated production repos (same `Q4LP v4` tables) | **Production Verified** | Dual RTX 3090 (MTP &amp; DFlash2): [qwen4-35B-lang-output](https://github.com/Burntgogi/qwen4-35B-lang-output) (`v0.3.0`) &amp; [qwen38-fn-ko-output](https://github.com/Burntgogi/qwen38-fn-ko-output) (`v0.2.4`). |
+| **`Strata`** | Dedicated production repos (same `Q4LP v4` tables) | **Production Verified** | Dual RTX 3090 (MTP &amp; DFlash2): [qwen4-35B-lang-output](https://github.com/Burntgogi/qwen4-35B-lang-output) (`v0.4.0`) &amp; [qwen38-fn-ko-output](https://github.com/Burntgogi/qwen38-fn-ko-output) (`v0.2.4`). |
 | **`Project Maya` / `NInfer`** | Shared `native/lang_policy_*.hpp` | **Roadmap / Community** | Reuse engine-agnostic C++17/20 core headers; thin engine bridge needed. |
 
 ## Quick Start
@@ -120,16 +121,16 @@ llm-lang-output proxy --backend sglang --upstream http://127.0.0.1:30000 --table
 
 | Group | Profiles | Allowed Scripts | Blocked Cross-Script Leaks |
 | --- | --- | --- | --- |
-| Korean | `ko`, `ko-cjk` | `Hang + Latn` (`ko-cjk` adds `Hani+Hira+Kana` for CJK i18n) | **0%** Han/Cyrl/Kana (`ko`), **0%** Arabic/Cyrl (`ko-cjk`) |
+| Korean | `ko`, `ko-cjk` | `Hang + ASCII Latn` (`ko-cjk` adds `Hani+Hira+Kana` for CJK i18n) | **0%** Han/Cyrl/Kana/non-ASCII Latn (`ko`), **0%** Arabic/Cyrl/non-ASCII Latn (`ko-cjk`) |
 | English &amp; Latin | `en`, `de`, `fr`, `es`, `pl`, `vi`, `sr-Latn` | `Latn` | **0%** Han, Hangul, Cyrillic, Kana |
-| Cyrillic | `ru`, `uk`, `sr-Cyrl`, `ru-strict-script` | `Cyrl + Latn` (`Cyrl` only for strict) | **0%** Han, Hangul, Kana |
-| Japanese | `ja` | `Hani + Hira + Kana + Latn` | **0%** Hangul, Cyrillic |
-| Chinese | `zh-Hans`, `zh-Hant` | `Hani (+ Bopo) + Latn` | **0%** Hangul, Cyrillic, Kana |
+| Cyrillic | `ru`, `uk`, `sr-Cyrl`, `ru-strict-script` | `Cyrl + ASCII Latn` (`Cyrl` only for strict) | **0%** Han, Hangul, Kana, non-ASCII Latn |
+| Japanese | `ja` | `Hani + Hira + Kana + ASCII Latn` | **0%** Hangul, Cyrillic, non-ASCII Latn |
+| Chinese | `zh-Hans`, `zh-Hant` | `Hani (+ Bopo) + ASCII Latn` | **0%** Hangul, Cyrillic, Kana, non-ASCII Latn |
 
 ## Detailed Documentation &amp; Sister Repositories
 
 - **[Engine Support, Verification Evidence &amp; Contributor Guide](docs/engine-support.md)** — Tokenizer qualification rules, recorded E2E &amp; smoke evidence, known limits, and contribution checklist
-- **[qwen4-35B-lang-output (`v0.3.0`)](https://github.com/Burntgogi/qwen4-35B-lang-output)** — Production-verified Strata CUDA L2-bitset + MTP/DFlash2 integration for Qwen4-35B-A3B (byte-identical `Q4LP v4` tables &amp; [Interactive Guide](https://burntgogi.github.io/qwen4-35B-lang-output/))
+- **[qwen4-35B-lang-output (`v0.4.0`)](https://github.com/Burntgogi/qwen4-35B-lang-output)** — Production-verified Strata CUDA L2-bitset + MTP/DFlash2 integration for Qwen4-35B-A3B (byte-identical `Q4LP v4` tables &amp; [Interactive Guide](https://burntgogi.github.io/qwen4-35B-lang-output/))
 - **[qwen38-fn-ko-output (`v0.2.4`)](https://github.com/Burntgogi/qwen38-fn-ko-output)** — Strata integration for Qwen 3.8 Flash Next
 
 ---
