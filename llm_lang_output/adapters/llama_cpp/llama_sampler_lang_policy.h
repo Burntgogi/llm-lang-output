@@ -15,9 +15,12 @@ struct llama_lang_policy_params {
     float       mthr_margin   = 0.5f;
     uint32_t    tool_open_id  = 0xFFFFFFFFu;
     uint32_t    tool_close_id = 0xFFFFFFFFu;
+    bool        tool_protect_body = false;
     uint32_t    think_open_id = 0xFFFFFFFFu;
     uint32_t    think_close_id = 0xFFFFFFFFu;
     bool        start_in_think = false;
+    bool        start_in_tool = false;
+    int64_t     turn_start_tok = -1;
     uint32_t    think_min_vis_reserve = 0;
     bool        think_allow_tool = false;
     bool        think_allow_eos = false;

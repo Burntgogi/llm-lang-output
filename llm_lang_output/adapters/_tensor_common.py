@@ -42,21 +42,52 @@ def parse_tool_pair(
     return None, None
 
 
+def detect_turn_initial_channel(
+    prompt_ids: Any,
+    t_open: int | None,
+    t_close: int | None,
+    th_open: int | None,
+    th_close: int | None,
+    turn_start_tok: int | None = None,
+) -> int:
+    """Engine-side single source of truth: forward scan of the CURRENT assistant turn (after last turn_start_tok)
+    to determine initial channel (CHAN_VIS / CHAN_THINK / forced CHAN_TOOL)."""
+    if not prompt_ids:
+        return CHAN_VIS
+    ids = [int(x) for x in prompt_ids]
+    start = 0
+    if turn_start_tok is not None and turn_start_tok >= 0:
+        marker = int(turn_start_tok)
+        for i in range(len(ids) - 1, -1, -1):
+            if ids[i] == marker:
+                start = i + 1
+                break
+    has_think = th_open is not None and th_close is not None and th_open != th_close
+    has_tool = t_open is not None and t_close is not None and t_open != t_close
+    ch = CHAN_VIS
+    for tok in ids[start:]:
+        if ch == CHAN_VIS:
+            if has_think and tok == th_open:
+                ch = CHAN_THINK
+            elif has_tool and tok == t_open:
+                ch = CHAN_TOOL
+        elif ch == CHAN_THINK:
+            if has_think and tok == th_close:
+                ch = CHAN_VIS
+        elif ch == CHAN_TOOL:
+            if has_tool and tok == t_close:
+                ch = CHAN_VIS
+    return ch
+
+
 def detect_start_in_think(
     prompt_ids: Any,
     think_open_id: int | None,
     think_close_id: int | None,
+    turn_start_tok: int | None = None,
 ) -> bool:
-    """Engine-side single source of truth: True iff rendered prompt ends inside an unclosed <think>."""
-    if think_open_id is None or think_close_id is None or think_open_id == think_close_id or not prompt_ids:
-        return False
-    for raw in reversed(prompt_ids):
-        tok = int(raw)
-        if tok == think_close_id:
-            return False
-        if tok == think_open_id:
-            return True
-    return False
+    """Engine-side single source of truth: True iff current turn ends inside an unclosed <think>."""
+    return detect_turn_initial_channel(prompt_ids, None, None, think_open_id, think_close_id, turn_start_tok) == CHAN_THINK
 
 
 def make_native_session(
@@ -70,11 +101,15 @@ def make_native_session(
     extra_allow: tuple[int, ...],
     th_open: int | None,
     th_close: int | None,
-    start_in_think: bool,
-    think_min_vis_reserve: int,
-    think_allow_tool: bool,
-    think_allow_eos: bool,
+    start_in_think: bool = False,
+    initial_channel: int | None = None,
+    tool_protect_body: bool = False,
+    think_min_vis_reserve: int = 0,
+    think_allow_tool: bool = False,
+    think_allow_eos: bool = False,
 ) -> NativePolicySession:
+    if think_min_vis_reserve != 0 or think_allow_tool or think_allow_eos:
+        raise ValueError("retired think options (min_vis_reserve/allow_tool/allow_eos) are unsupported in v0.1")
     sess = NativePolicySession(
         eng,
         max_tokens=max_tokens,
@@ -82,17 +117,18 @@ def make_native_session(
         mthr_margin=mthr_margin,
         tool_open_id=t_open,
         tool_close_id=t_close,
+        tool_protect_body=tool_protect_body,
         extra_allow=extra_allow,
     )
+    eff_ch = initial_channel if initial_channel is not None else (CHAN_THINK if start_in_think else CHAN_VIS)
     if th_open is not None and th_close is not None:
         sess.configure_think(
             th_open,
             th_close,
-            start_in_think=start_in_think,
-            min_vis_reserve=think_min_vis_reserve,
-            allow_tool=think_allow_tool,
-            allow_eos=think_allow_eos,
+            start_in_think=(eff_ch == CHAN_THINK),
         )
+    if eff_ch == CHAN_TOOL and t_open is not None and t_close is not None:
+        sess.set_initial_channel(CHAN_TOOL)
     return sess
 
 

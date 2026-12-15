@@ -166,17 +166,52 @@ int main(int argc, char** argv) {
 
     // 2b. Engine-side prompt observation for <think> prefill (start_in_think=false -> observe_prompt(<think>) enters CHAN_THINK!)
     {
+        // Retired non-zero think options MUST throw fail-closed
+        for (int bad = 0; bad < 3; ++bad) {
+            bool threw = false;
+            try {
+                llama_lang_policy_params bp = params;
+                bp.tool_open_id = 0xFFFFFFFFu;
+                bp.tool_close_id = 0xFFFFFFFFu;
+                bp.think_open_id = 1;
+                bp.think_close_id = 2;
+                if (bad == 0) bp.think_min_vis_reserve = 1;
+                if (bad == 1) bp.think_allow_tool = true;
+                if (bad == 2) bp.think_allow_eos = true;
+                llama_sampler * s = llama_sampler_init_lang_policy(&vocab, bp);
+                if (s) llama_sampler_free(s);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            assert(threw);
+        }
+
         llama_lang_policy_params tp = params;
         tp.tool_open_id = 0xFFFFFFFFu;
         tp.tool_close_id = 0xFFFFFFFFu;
         tp.think_open_id = 1;
         tp.think_close_id = 2;
         tp.start_in_think = false;
-        tp.think_min_vis_reserve = 1;
+        tp.turn_start_tok = 3;  // use token 3 as synthetic turn boundary
+        tp.think_min_vis_reserve = 0;
         llama_sampler * ts = llama_sampler_init_lang_policy(&vocab, tp);
         assert(ts != nullptr);
+        // Stale unclosed <think>(1) BEFORE turn_start_tok(3) MUST NOT pollute current turn!
+        llama_sampler_lang_policy_observe_prompt(ts, 1);
         llama_sampler_lang_policy_observe_prompt(ts, 3);
-        llama_sampler_lang_policy_observe_prompt(ts, 1);  // unclosed <think> in rendered prompt
+        for (auto & d : cand) d.logit = -5.0f;
+        for (auto & d : cand) {
+            if (d.id == 8) d.logit = 12.0f;
+            if (d.id == 4) d.logit = 3.5f;
+        }
+        llama_sampler_apply(ts, &arr);
+        assert(llama_sampler_lang_policy_last_status(ts) == 0);
+        for (const auto & d : cand) {
+            if (d.id == 8) assert(std::isinf(d.logit) && d.logit < 0);  // VIS blocks Han!
+            if (d.id == 4) assert(std::fabs(d.logit - 5.5f) < 1e-5f);
+        }
+        // Unclosed <think>(1) AFTER turn_start_tok(3) enters CHAN_THINK!
+        llama_sampler_lang_policy_observe_prompt(ts, 1);
         for (auto & d : cand) d.logit = -5.0f;
         for (auto & d : cand) {
             if (d.id == 8) d.logit = 12.0f;  // Han allowed in THINK without MTHR
@@ -202,6 +237,32 @@ int main(int argc, char** argv) {
             if (d.id == 4) assert(std::fabs(d.logit - 5.5f) < 1e-5f);
         }
         llama_sampler_free(ts);
+    }
+
+    // 2c. Protected CH_TOOL (tool_protect_body=true) + forced <tool_call> detection in prompt
+    {
+        llama_lang_policy_params pp = params;
+        pp.tool_protect_body = true;
+        pp.turn_start_tok = 3;
+        llama_sampler * ps = llama_sampler_init_lang_policy(&vocab, pp);
+        assert(ps != nullptr);
+        llama_sampler_lang_policy_observe_prompt(ps, 3);
+        llama_sampler_lang_policy_observe_prompt(ps, 1);  // forced <tool_call> in prompt -> CHAN_TOOL!
+        for (auto & d : cand) d.logit = -5.0f;
+        for (auto & d : cand) {
+            if (d.id == 8) d.logit = 12.0f;  // Han BLOCKED even inside protected CH_TOOL!
+            if (d.id == 4) d.logit = 3.5f;   // Hangul ALLOWED without MTHR boost!
+            if (d.id == 2) d.logit = 1.0f;   // </tool_call> ALLOWED at root!
+        }
+        llama_sampler_apply(ps, &arr);
+        assert(llama_sampler_lang_policy_last_status(ps) == 0);
+        for (const auto & d : cand) {
+            if (d.id == 8) assert(std::isinf(d.logit) && d.logit < 0);
+            if (d.id == 4) assert(std::fabs(d.logit - 3.5f) < 1e-5f);
+            if (d.id == 2) assert(std::fabs(d.logit - 1.0f) < 1e-5f);
+            if (d.id == 0) assert(std::isinf(d.logit) && d.logit < 0);  // EOS blocked in TOOL
+        }
+        llama_sampler_free(ps);
     }
 
     // 3. Tampered manifest SHA-256 directory (argv[2]) MUST fail closed!

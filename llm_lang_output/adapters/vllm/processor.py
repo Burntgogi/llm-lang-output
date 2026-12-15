@@ -34,7 +34,7 @@ from ...manifest import OperatorTableRegistry
 from .._tensor_common import (
     DeviceProfileCache,
     apply_row_policy_session,
-    detect_start_in_think,
+    detect_turn_initial_channel,
     make_native_session,
     parse_max_tokens,
     parse_tool_pair,
@@ -98,8 +98,10 @@ class LangPolicyLogitsProcessor(_VllmBase):
                     raise ValueError(f"{k} must be finite >= 0")
         if "lang_policy_max_tokens" in extra and extra["lang_policy_max_tokens"] is not None:
             parse_max_tokens(extra["lang_policy_max_tokens"])
-        if "lang_policy_think_min_vis_reserve" in extra and extra["lang_policy_think_min_vis_reserve"] is not None:
-            parse_max_tokens(extra["lang_policy_think_min_vis_reserve"])
+        if "lang_policy_think_min_vis_reserve" in extra and int(extra["lang_policy_think_min_vis_reserve"] or 0) != 0:
+            raise ValueError("lang_policy_think_min_vis_reserve is retired in v0.1")
+        if extra.get("lang_policy_think_allow_tool") or extra.get("lang_policy_think_allow_eos"):
+            raise ValueError("lang_policy_think_allow_tool/allow_eos are retired in v0.1")
 
     def is_argmax_invariant(self) -> bool:
         return False
@@ -148,11 +150,18 @@ class LangPolicyLogitsProcessor(_VllmBase):
         )
         if th_open is not None and t_open is not None and len({t_open, t_close, th_open, th_close}) != 4:
             th_open, th_close = None, None
-        start_in_think = (
-            detect_start_in_think(prompt_token_ids, th_open, th_close)
-            if prompt_token_ids
-            else bool(extra.get("lang_policy_start_in_think", False))
-        )
+        turn_start_tok = extra.get("lang_policy_turn_start_tok")
+        if prompt_token_ids:
+            init_ch = detect_turn_initial_channel(
+                prompt_token_ids, t_open, t_close, th_open, th_close,
+                int(turn_start_tok) if turn_start_tok is not None else None,
+            )
+        else:
+            init_ch = (
+                CHAN_THINK if bool(extra.get("lang_policy_start_in_think", False))
+                else (CHAN_TOOL if bool(extra.get("lang_policy_start_in_tool", False)) else CHAN_VIS)
+            )
+        tool_protect_body = bool(extra.get("lang_policy_tool_protect_body", False))
         min_vis_reserve = parse_max_tokens(extra.get("lang_policy_think_min_vis_reserve"), fallback=0)
         allow_tool = bool(extra.get("lang_policy_think_allow_tool", False))
         allow_eos = bool(extra.get("lang_policy_think_allow_eos", False))
@@ -164,15 +173,16 @@ class LangPolicyLogitsProcessor(_VllmBase):
             mthr_margin=mthr_margin,
             t_open=t_open,
             t_close=t_close,
+            tool_protect_body=tool_protect_body,
             extra_allow=ea,
             th_open=th_open,
             th_close=th_close,
-            start_in_think=start_in_think,
+            initial_channel=init_ch,
             think_min_vis_reserve=min_vis_reserve,
             think_allow_tool=allow_tool,
             think_allow_eos=allow_eos,
         )
-        has_extra = bool(ea) or (t_open is not None) or (th_open is not None) or (min_vis_reserve > 0)
+        has_extra = bool(ea) or (t_open is not None) or (th_open is not None)
         st = _ReqPolicyState(
             profile=str(profile), engine=eng, cache=dc, session=sess,
             output_token_ids=output_token_ids, initial_max_tokens=max_toks,

@@ -40,13 +40,13 @@ except Exception:  # pragma: no cover
         def to_str(cls) -> str:
             raise RuntimeError("sglang is not installed; cannot serialize SGLangLangPolicyProcessor with dill")
 
-from ...engine import CHAN_VIS, STATUS_OK, NativePolicySession, PolicyEngine
+from ...engine import CHAN_THINK, CHAN_TOOL, CHAN_VIS, STATUS_OK, NativePolicySession, PolicyEngine
 from ...manifest import OperatorTableRegistry
 from .._tensor_common import (
     DeviceProfileCache,
     apply_row_policy,
     apply_row_policy_session,
-    detect_start_in_think,
+    detect_turn_initial_channel,
     make_native_session,
     parse_max_tokens,
     parse_tool_pair,
@@ -93,7 +93,8 @@ def _replay_session(
     extra_allow: tuple[int, ...],
     th_open: int | None,
     th_close: int | None,
-    start_in_think: bool,
+    initial_channel: int,
+    tool_protect_body: bool,
     think_min_vis_reserve: int,
     think_allow_tool: bool,
     think_allow_eos: bool,
@@ -133,10 +134,11 @@ def _replay_session(
         mthr_margin=mthr_margin,
         t_open=t_open,
         t_close=t_close,
+        tool_protect_body=tool_protect_body,
         extra_allow=extra_allow,
         th_open=th_open,
         th_close=th_close,
-        start_in_think=start_in_think,
+        initial_channel=initial_channel,
         think_min_vis_reserve=think_min_vis_reserve,
         think_allow_tool=think_allow_tool,
         think_allow_eos=think_allow_eos,
@@ -236,25 +238,32 @@ class SGLangLangPolicyProcessor(_SglangBase):
                 or getattr(req_obj, "fill_ids", None)
                 if req_obj is not None else None
             )
-            start_in_think = (
-                detect_start_in_think(prompt_ids, th_open, th_close)
-                if prompt_ids
-                else bool(param.get("lang_policy_start_in_think", False))
-            )
+            turn_start_tok = param.get("lang_policy_turn_start_tok")
+            if prompt_ids:
+                init_ch = detect_turn_initial_channel(
+                    prompt_ids, t_open, t_close, th_open, th_close,
+                    int(turn_start_tok) if turn_start_tok is not None else None,
+                )
+            else:
+                init_ch = (
+                    CHAN_THINK if bool(param.get("lang_policy_start_in_think", False))
+                    else (CHAN_TOOL if bool(param.get("lang_policy_start_in_tool", False)) else CHAN_VIS)
+                )
+            tool_protect_body = bool(param.get("lang_policy_tool_protect_body", False))
             min_vis_reserve = parse_max_tokens(param.get("lang_policy_think_min_vis_reserve"), fallback=0)
             allow_tool = bool(param.get("lang_policy_think_allow_tool", False))
             allow_eos = bool(param.get("lang_policy_think_allow_eos", False))
             ea = tuple(int(x) for x in (param.get("lang_policy_extra_allow") or ()) if 0 <= int(x) < eng.vocab_size)
             req_key = (
-                id(req_obj), id(eng), max_toks, t_open, t_close, ea,
-                th_open, th_close, start_in_think, min_vis_reserve, allow_tool, allow_eos,
+                id(req_obj), id(eng), max_toks, t_open, t_close, tool_protect_body, ea,
+                th_open, th_close, init_ch, min_vis_reserve, allow_tool, allow_eos,
             )
-            has_extra = bool(ea) or (t_open is not None) or (th_open is not None) or (min_vis_reserve > 0)
+            has_extra = bool(ea) or (t_open is not None) or (th_open is not None)
             try:
                 sess = _replay_session(
                     eng, output_ids, max_toks, mthr_delta, mthr_margin,
                     t_open, t_close, ea,
-                    th_open, th_close, start_in_think, min_vis_reserve, allow_tool, allow_eos,
+                    th_open, th_close, init_ch, tool_protect_body, min_vis_reserve, allow_tool, allow_eos,
                     req_key=req_key,
                 )
                 apply_row_policy_session(

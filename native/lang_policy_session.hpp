@@ -56,16 +56,18 @@ inline uint8_t utf8_step_bytes(uint8_t st, const uint8_t* data, size_t len) noex
 }
 
 struct ToolTokens {
-    uint32_t open_id  = UINT32_MAX;
-    uint32_t close_id = UINT32_MAX;
-    bool enabled      = false;
+    uint32_t open_id      = UINT32_MAX;
+    uint32_t close_id     = UINT32_MAX;
+    bool enabled          = false;
+    bool protect_body     = false;  // true => tool_policy=ascii_plus_target
 
-    static ToolTokens make(uint32_t open_tok, uint32_t close_tok, uint32_t vocab_size) noexcept {
+    static ToolTokens make(uint32_t open_tok, uint32_t close_tok, uint32_t vocab_size, bool protect_body = false) noexcept {
         ToolTokens t;
         if (open_tok < vocab_size && close_tok < vocab_size && open_tok != close_tok) {
             t.open_id = open_tok;
             t.close_id = close_tok;
             t.enabled = true;
+            t.protect_body = protect_body;
         }
         return t;
     }
@@ -78,9 +80,10 @@ struct SessionConfig {
     ToolTokens tool_tokens         = {};
     ToolTokens think_tokens        = {};
     bool     start_in_think        = false;
-    uint32_t think_min_vis_reserve = 0;     // R_min: visible tokens reserved after </think> (0 = legacy, >=1 = visible answer required)
-    bool     think_allow_tool      = false; // template allows <tool_call> inside <think> (returns to CHAN_THINK on </tool_call>)
-    bool     think_allow_eos       = false; // template allows EOS inside <think> when visible obligation is satisfied
+    bool     start_in_tool         = false;
+    uint32_t think_min_vis_reserve = 0;     // retired in v0.1; non-zero rejected fail-closed
+    bool     think_allow_tool      = false; // retired in v0.1; true rejected fail-closed
+    bool     think_allow_eos       = false; // retired in v0.1; true rejected fail-closed
     std::vector<uint32_t> extra_allow;
     bool     require_full_mthr     = false;
 };
@@ -103,13 +106,12 @@ public:
             !std::isfinite(cfg_.mthr_margin) || cfg_.mthr_margin < 0.0f) {
             throw std::invalid_argument("PolicySession: non-finite or negative MTHR params");
         }
-        std::vector<uint32_t> clean_extra;
-        clean_extra.reserve(cfg_.extra_allow.size());
-        for (uint32_t tid : cfg_.extra_allow)
-            if (tid < pol_->vocab_size) clean_extra.push_back(tid);
-        std::sort(clean_extra.begin(), clean_extra.end());
-        clean_extra.erase(std::unique(clean_extra.begin(), clean_extra.end()), clean_extra.end());
-        cfg_.extra_allow = std::move(clean_extra);
+        if (cfg_.think_min_vis_reserve != 0u || cfg_.think_allow_tool || cfg_.think_allow_eos) {
+            throw std::invalid_argument("PolicySession: retired think options (min_vis_reserve/allow_tool/allow_eos) unsupported");
+        }
+        if (cfg_.start_in_think && cfg_.start_in_tool) {
+            throw std::invalid_argument("PolicySession: start_in_think and start_in_tool are mutually exclusive");
+        }
 
         if (cfg_.tool_tokens.enabled) {
             if (cfg_.tool_tokens.open_id >= pol_->vocab_size ||
@@ -121,6 +123,21 @@ public:
             }
         }
         rebuild_channel_bitsets();
+
+        // Strict ROOT->ROOT UTF-8 validation of extra_allow at session creation (rejects partial BYTE like 0xC4, empty, control, EOS).
+        std::vector<uint32_t> clean_extra;
+        clean_extra.reserve(cfg_.extra_allow.size());
+        for (uint32_t tid : cfg_.extra_allow) {
+            if (!is_valid_extra_allow_token(tid)) {
+                throw std::invalid_argument("PolicySession: extra_allow token must be non-empty complete UTF-8 NORMAL/BYTE non-control token");
+            }
+            clean_extra.push_back(tid);
+        }
+        std::sort(clean_extra.begin(), clean_extra.end());
+        clean_extra.erase(std::unique(clean_extra.begin(), clean_extra.end()), clean_extra.end());
+        cfg_.extra_allow = std::move(clean_extra);
+        rebuild_channel_bitsets();
+
         mask_buf_.resize(pol_->bit_words, 0ULL);
         reset(cfg_.max_tokens);
     }
@@ -132,22 +149,69 @@ public:
         bool allow_tool = false,
         bool allow_eos = false)
     {
+        if (min_vis_reserve != 0u || allow_tool || allow_eos) {
+            throw std::invalid_argument("PolicySession: retired think options (min_vis_reserve/allow_tool/allow_eos) unsupported");
+        }
         cfg_.think_tokens = think_toks;
         cfg_.start_in_think = start_in_think;
-        cfg_.think_min_vis_reserve = min_vis_reserve;
-        cfg_.think_allow_tool = allow_tool;
-        cfg_.think_allow_eos = allow_eos;
+        if (start_in_think) cfg_.start_in_tool = false;
+        cfg_.think_min_vis_reserve = 0;
+        cfg_.think_allow_tool = false;
+        cfg_.think_allow_eos = false;
         rebuild_channel_bitsets();
+        for (uint32_t tid : cfg_.extra_allow) {
+            if (!is_valid_extra_allow_token(tid)) {
+                throw std::invalid_argument("PolicySession: extra_allow conflicts with think control token");
+            }
+        }
         reset(cfg_.max_tokens);
     }
+
+    void set_tool_protect_body(bool protect_body) {
+        if (protect_body && !cfg_.tool_tokens.enabled) {
+            throw std::invalid_argument("PolicySession: tool_protect_body requires enabled tool tokens");
+        }
+        cfg_.tool_tokens.protect_body = protect_body;
+        rebuild_channel_bitsets();
+    }
+
+    Status set_initial_channel(uint8_t ch) noexcept {
+        if (ch == CHAN_VIS) {
+            cfg_.start_in_think = false;
+            cfg_.start_in_tool = false;
+            channel_ = CHAN_VIS;
+            dfa_state_ = 0;
+            think_utf8_state_ = UTF8_ST_ROOT;
+            return STATUS_OK;
+        }
+        if (ch == CHAN_THINK && cfg_.think_tokens.enabled) {
+            cfg_.start_in_think = true;
+            cfg_.start_in_tool = false;
+            channel_ = CHAN_THINK;
+            dfa_state_ = 0;
+            think_utf8_state_ = UTF8_ST_ROOT;
+            return STATUS_OK;
+        }
+        if (ch == CHAN_TOOL && cfg_.tool_tokens.enabled) {
+            cfg_.start_in_think = false;
+            cfg_.start_in_tool = true;
+            channel_ = CHAN_TOOL;
+            dfa_state_ = 0;
+            think_utf8_state_ = UTF8_ST_ROOT;
+            return STATUS_OK;
+        }
+        return (last_status_ = STATUS_INVALID_STATE);
+    }
+
+    void mark_invalid_format() noexcept { last_status_ = STATUS_INVALID_FORMAT; }
 
     void reset(uint32_t max_tokens) noexcept {
         cfg_.max_tokens = max_tokens;
         dfa_state_ = 0;
-        channel_ = (cfg_.think_tokens.enabled && cfg_.start_in_think) ? CHAN_THINK : CHAN_VIS;
-        tool_return_chan_ = CHAN_VIS;
+        if (cfg_.think_tokens.enabled && cfg_.start_in_think) channel_ = CHAN_THINK;
+        else if (cfg_.tool_tokens.enabled && cfg_.start_in_tool) channel_ = CHAN_TOOL;
+        else channel_ = CHAN_VIS;
         think_utf8_state_ = UTF8_ST_ROOT;
-        vis_emitted_ = false;
         remaining_ = max_tokens;
         last_status_ = STATUS_OK;
         stats_ = SessionStats{};
@@ -162,49 +226,64 @@ public:
     const SessionStats&   stats()  const noexcept { return stats_; }
     uint16_t dfa_state()        const noexcept { return dfa_state_; }
     uint8_t  channel()          const noexcept { return channel_; }
-    uint8_t  tool_return_chan() const noexcept { return tool_return_chan_; }
     uint8_t  think_utf8_state() const noexcept { return think_utf8_state_; }
-    bool     vis_emitted()      const noexcept { return vis_emitted_; }
     uint32_t remaining()        const noexcept { return remaining_; }
     Status   last_status()      const noexcept { return last_status_; }
     const std::vector<uint64_t>& last_mask_words() const noexcept { return mask_buf_; }
 
     void set_remaining(uint32_t rem) noexcept { remaining_ = rem; }
 
-    // Engine-side prompt observation (e.g. llama.cpp common_sampler_accept with is_generated=false):
-    // tracks unclosed <think> in rendered prompt without consuming generation budget.
-    void observe_prompt_token(uint32_t tok) noexcept {
-        if (!cfg_.think_tokens.enabled || tok >= pol_->vocab_size) return;
-        if (tok == cfg_.think_tokens.open_id) {
-            channel_ = CHAN_THINK;
-            dfa_state_ = 0;
-            think_utf8_state_ = UTF8_ST_ROOT;
-        } else if (tok == cfg_.think_tokens.close_id) {
+    // Engine-side forward prompt observation (tracks THINK & forced TOOL in current assistant turn without consuming budget).
+    // Passing turn_start_tok >= 0 resets channel to CHAN_VIS at each new turn boundary (prevents stale prior-turn unclosed <think>).
+    void observe_prompt_token(uint32_t tok, int64_t turn_start_tok = -1) noexcept {
+        if (tok >= pol_->vocab_size) return;
+        if (turn_start_tok >= 0 && static_cast<uint64_t>(tok) == static_cast<uint64_t>(turn_start_tok)) {
             channel_ = CHAN_VIS;
             dfa_state_ = 0;
             think_utf8_state_ = UTF8_ST_ROOT;
+            return;
+        }
+        if (channel_ == CHAN_VIS) {
+            if (cfg_.think_tokens.enabled && tok == cfg_.think_tokens.open_id) {
+                channel_ = CHAN_THINK;
+                dfa_state_ = 0;
+                think_utf8_state_ = UTF8_ST_ROOT;
+            } else if (cfg_.tool_tokens.enabled && tok == cfg_.tool_tokens.open_id) {
+                channel_ = CHAN_TOOL;
+                dfa_state_ = 0;
+            }
+        } else if (channel_ == CHAN_THINK) {
+            if (cfg_.think_tokens.enabled && tok == cfg_.think_tokens.close_id) {
+                channel_ = CHAN_VIS;
+                dfa_state_ = 0;
+                think_utf8_state_ = UTF8_ST_ROOT;
+            }
+        } else if (channel_ == CHAN_TOOL) {
+            if (cfg_.tool_tokens.enabled && tok == cfg_.tool_tokens.close_id) {
+                channel_ = CHAN_VIS;
+                dfa_state_ = 0;
+            }
         }
     }
 
     inline bool is_visible_text_token(uint32_t tok) const noexcept {
+        if (tok >= pol_->vocab_size) return false;
         const uint8_t tt = pol_->tok_types[tok];
         return (tt == 1 || tt == 6) && (pol_->tok_offsets[tok + 1] > pol_->tok_offsets[tok]);
     }
 
+    inline bool is_valid_extra_allow_token(uint32_t tok) const noexcept {
+        if (tok >= pol_->vocab_size || pol_->is_eos_flag[tok]) return false;
+        if (cfg_.tool_tokens.enabled && (tok == cfg_.tool_tokens.open_id || tok == cfg_.tool_tokens.close_id)) return false;
+        if (cfg_.think_tokens.enabled && (tok == cfg_.think_tokens.open_id || tok == cfg_.think_tokens.close_id)) return false;
+        if (!is_visible_text_token(tok)) return false;
+        const uint32_t b0 = pol_->tok_offsets[tok];
+        const uint32_t b1 = pol_->tok_offsets[tok + 1];
+        return utf8_step_bytes(UTF8_ST_ROOT, pol_->tok_bytes.data() + b0, size_t(b1 - b0)) == UTF8_ST_ROOT;
+    }
+
     inline bool is_extra_allowed(uint32_t tok) const noexcept {
         return std::binary_search(cfg_.extra_allow.begin(), cfg_.extra_allow.end(), tok);
-    }
-
-    inline uint32_t eff_vis_reserve() const noexcept {
-        return vis_emitted_ ? 0u : cfg_.think_min_vis_reserve;
-    }
-
-    inline uint32_t think_close_cost() const noexcept {
-        return (cfg_.think_allow_eos && eff_vis_reserve() == 0u) ? 0u : 1u;
-    }
-
-    inline uint32_t tool_return_reserve() const noexcept {
-        return (tool_return_chan_ == CHAN_THINK) ? (think_close_cost() + eff_vis_reserve()) : eff_vis_reserve();
     }
 
     inline bool is_token_allowed(uint32_t tok, uint32_t rem_after) const noexcept {
@@ -216,28 +295,23 @@ public:
                 (tok == cfg_.think_tokens.open_id || tok == cfg_.think_tokens.close_id)) {
                 return false;
             }
-            const uint32_t ret_req = tool_return_reserve();
-            if (tok == cfg_.tool_tokens.close_id) return rem_after >= ret_req;
-            if (rem_after < 1u + ret_req) return false;
-            uint8_t tt = pol_->tok_types[tok];
-            return (tt == 1 || tt == 6) || is_extra_allowed(tok);
+            if (!cfg_.tool_tokens.protect_body) {
+                if (tok == cfg_.tool_tokens.close_id) return true;
+                if (rem_after < 1u) return false;
+                return is_visible_text_token(tok);
+            }
+            // Protected TOOL body (tool_policy=ascii_plus_target):
+            if (tok == cfg_.tool_tokens.close_id) return dfa_state_ < pol_->dfa.num_roots;
+            if (rem_after < 1u) return false;
+            return pol_->is_allowed(dfa_state_, tok, rem_after - 1u);
         }
         if (channel_ == CHAN_THINK) {
             if (!cfg_.think_tokens.enabled) return false;
-            if (tok == cfg_.think_tokens.open_id) return false;
-            const uint32_t close_req = eff_vis_reserve();
-            const uint32_t text_req = think_close_cost() + close_req;
-            if (pol_->is_eos_flag[tok]) {
-                return cfg_.think_allow_eos && (think_utf8_state_ == UTF8_ST_ROOT) && (close_req == 0u);
-            }
+            if (pol_->is_eos_flag[tok] || tok == cfg_.think_tokens.open_id) return false;
+            if (cfg_.tool_tokens.enabled && (tok == cfg_.tool_tokens.open_id || tok == cfg_.tool_tokens.close_id))
+                return false;
             if (tok == cfg_.think_tokens.close_id) {
-                return (think_utf8_state_ == UTF8_ST_ROOT) && (rem_after >= close_req);
-            }
-            if (cfg_.tool_tokens.enabled) {
-                if (tok == cfg_.tool_tokens.open_id) {
-                    return cfg_.think_allow_tool && (think_utf8_state_ == UTF8_ST_ROOT) && (rem_after >= 1u + text_req);
-                }
-                if (tok == cfg_.tool_tokens.close_id) return false;
+                return think_utf8_state_ == UTF8_ST_ROOT;
             }
             const uint8_t tt = pol_->tok_types[tok];
             if (tt == 1 || tt == 6) {
@@ -247,31 +321,26 @@ public:
                 const uint8_t ns = utf8_step_bytes(think_utf8_state_, pol_->tok_bytes.data() + b0, size_t(b1 - b0));
                 if (ns >= 8u) return false;
                 const uint16_t ucost = min_utf8_close_tokens_[ns];
-                if (ucost == DIST_INF) return false;
-                return rem_after >= uint32_t(ucost) + text_req;
+                return ucost != DIST_INF && rem_after >= uint32_t(ucost);
             }
-            return (think_utf8_state_ == UTF8_ST_ROOT) && (rem_after >= text_req) && is_extra_allowed(tok);
+            return false;
         }
         // CHAN_VIS
         if (pol_->is_eos_flag[tok]) {
-            return (dfa_state_ < pol_->dfa.num_roots) && (eff_vis_reserve() == 0u);
+            return dfa_state_ < pol_->dfa.num_roots;
         }
         if (cfg_.tool_tokens.enabled) {
             if (tok == cfg_.tool_tokens.open_id)
-                return (dfa_state_ < pol_->dfa.num_roots) && (rem_after >= 1u + eff_vis_reserve());
+                return (dfa_state_ < pol_->dfa.num_roots) && (rem_after >= 1u);
             if (tok == cfg_.tool_tokens.close_id) return false;
         }
         if (cfg_.think_tokens.enabled) {
-            if (tok == cfg_.think_tokens.open_id) {
-                const uint32_t need = std::max(1u, think_close_cost() + eff_vis_reserve());
-                return (dfa_state_ < pol_->dfa.num_roots) && (rem_after >= need);
-            }
+            if (tok == cfg_.think_tokens.open_id)
+                return (dfa_state_ < pol_->dfa.num_roots) && (rem_after >= 1u);
             if (tok == cfg_.think_tokens.close_id) return false;
         }
         if (pol_->is_allowed(dfa_state_, tok, rem_after)) return true;
-        if ((dfa_state_ < pol_->dfa.num_roots) && is_extra_allowed(tok)) {
-            return is_visible_text_token(tok) || (rem_after >= eff_vis_reserve());
-        }
+        if ((dfa_state_ < pol_->dfa.num_roots) && is_extra_allowed(tok)) return true;
         return false;
     }
 
@@ -284,42 +353,46 @@ public:
                 std::memset(out, 0, nbytes);
                 return;
             }
-            const uint32_t ret_req = tool_return_reserve();
-            if (rem_after < ret_req) {
-                std::memset(out, 0, nbytes);
-            } else if (rem_after == ret_req) {
-                std::memset(out, 0, nbytes);
-                out[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
-            } else {
-                std::memcpy(out, tool_allowed_bits_->data(), nbytes);
+            if (!cfg_.tool_tokens.protect_body) {
+                if (rem_after == 0u) {
+                    std::memset(out, 0, nbytes);
+                    out[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
+                } else {
+                    std::memcpy(out, tool_allowed_bits_->data(), nbytes);
+                }
+                return;
             }
+            // Protected TOOL body (ascii_plus_target):
+            std::memset(out, 0, nbytes);
+            const bool at_root = dfa_state_ < pol_->dfa.num_roots;
+            if (rem_after >= 1u) {
+                pol_->fill_valid_bitset(dfa_state_, rem_after - 1u, out);
+                for (uint32_t eid : pol_->eos_ids) out[eid >> 6] &= ~(1ULL << (eid & 63u));
+                out[cfg_.tool_tokens.open_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.open_id & 63u));
+                if (cfg_.think_tokens.enabled) {
+                    out[cfg_.think_tokens.open_id >> 6] &= ~(1ULL << (cfg_.think_tokens.open_id & 63u));
+                    out[cfg_.think_tokens.close_id >> 6] &= ~(1ULL << (cfg_.think_tokens.close_id & 63u));
+                }
+            }
+            if (at_root)
+                out[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
+            else
+                out[cfg_.tool_tokens.close_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.close_id & 63u));
             return;
         }
         if (channel_ == CHAN_THINK) {
             std::memset(out, 0, nbytes);
             if (!cfg_.think_tokens.enabled) return;
-            const uint32_t close_req = eff_vis_reserve();
-            const uint32_t text_req = think_close_cost() + close_req;
             if (think_utf8_state_ == UTF8_ST_ROOT) {
-                if (rem_after >= text_req) {
-                    std::memcpy(out, think_root_complete_bits_->data(), nbytes);
-                    for (const auto& pe : *think_root_partial_edges_) {
-                        if (rem_after >= uint32_t(pe.close_cost) + text_req)
-                            out[pe.tok >> 6] |= 1ULL << (pe.tok & 63u);
-                    }
+                std::memcpy(out, think_root_complete_bits_->data(), nbytes);
+                for (const auto& pe : *think_root_partial_edges_) {
+                    if (rem_after >= uint32_t(pe.close_cost))
+                        out[pe.tok >> 6] |= 1ULL << (pe.tok & 63u);
                 }
-                if (rem_after >= close_req) {
-                    out[cfg_.think_tokens.close_id >> 6] |= 1ULL << (cfg_.think_tokens.close_id & 63u);
-                }
-                if (cfg_.think_allow_eos && close_req == 0u) {
-                    for (uint32_t eid : pol_->eos_ids) out[eid >> 6] |= 1ULL << (eid & 63u);
-                }
-                if (cfg_.think_allow_tool && cfg_.tool_tokens.enabled && rem_after >= 1u + text_req) {
-                    out[cfg_.tool_tokens.open_id >> 6] |= 1ULL << (cfg_.tool_tokens.open_id & 63u);
-                }
+                out[cfg_.think_tokens.close_id >> 6] |= 1ULL << (cfg_.think_tokens.close_id & 63u);
             } else if (think_utf8_state_ < 8u) {
                 for (const auto& me : (*think_mid_edges_)[think_utf8_state_]) {
-                    if (rem_after >= uint32_t(me.close_cost) + text_req)
+                    if (rem_after >= uint32_t(me.close_cost))
                         out[me.tok >> 6] |= 1ULL << (me.tok & 63u);
                 }
             }
@@ -327,26 +400,20 @@ public:
         }
         pol_->fill_valid_bitset(dfa_state_, rem_after, out);
         const bool at_root = dfa_state_ < pol_->dfa.num_roots;
-        const uint32_t vis_res = eff_vis_reserve();
         if (at_root) {
             for (uint32_t tid : cfg_.extra_allow) {
-                if (is_visible_text_token(tid) || rem_after >= vis_res)
-                    out[tid >> 6] |= 1ULL << (tid & 63u);
+                out[tid >> 6] |= 1ULL << (tid & 63u);
             }
         }
-        if (vis_res > 0u) {
-            for (uint32_t eid : pol_->eos_ids) out[eid >> 6] &= ~(1ULL << (eid & 63u));
-        }
         if (cfg_.tool_tokens.enabled) {
-            if (at_root && rem_after >= 1u + eff_vis_reserve())
+            if (at_root && rem_after >= 1u)
                 out[cfg_.tool_tokens.open_id >> 6] |= 1ULL << (cfg_.tool_tokens.open_id & 63u);
             else
                 out[cfg_.tool_tokens.open_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.open_id & 63u));
             out[cfg_.tool_tokens.close_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.close_id & 63u));
         }
         if (cfg_.think_tokens.enabled) {
-            const uint32_t need = std::max(1u, think_close_cost() + eff_vis_reserve());
-            if (at_root && rem_after >= need)
+            if (at_root && rem_after >= 1u)
                 out[cfg_.think_tokens.open_id >> 6] |= 1ULL << (cfg_.think_tokens.open_id & 63u);
             else
                 out[cfg_.think_tokens.open_id >> 6] &= ~(1ULL << (cfg_.think_tokens.open_id & 63u));
@@ -499,7 +566,7 @@ public:
                         tm &= tm - 1ULL;
                         float v = logits[t];
                         if (std::isfinite(v))
-                            logits[t] = (v > fmax - cfg_.mthr_delta) ? fmax : (v + cfg_.mthr_delta);
+                            logits[t] = std::fmin(v + cfg_.mthr_delta, fmax);
                     }
                 }
             }
@@ -564,7 +631,7 @@ public:
                     if ((mask[w] & root_bits[w] & pol_->target_script_bits[w]) & bit) {
                         const float v = get_logit(elems[i]);
                         if (std::isfinite(v))
-                            set_logit(elems[i], (v > fmax - cfg_.mthr_delta) ? fmax : (v + cfg_.mthr_delta));
+                            set_logit(elems[i], std::fmin(v + cfg_.mthr_delta, fmax));
                     }
                 }
             }
@@ -581,10 +648,14 @@ public:
 
         if (channel_ == CHAN_TOOL) {
             if (tok == cfg_.tool_tokens.close_id) {
-                channel_ = tool_return_chan_;
-                tool_return_chan_ = CHAN_VIS;
+                channel_ = CHAN_VIS;
                 dfa_state_ = 0;
                 think_utf8_state_ = UTF8_ST_ROOT;
+            } else if (cfg_.tool_tokens.protect_body) {
+                uint16_t nxt = pol_->advance_token(dfa_state_, tok);
+                if (nxt == INVALID_STATE || pol_->closing_distance[nxt] > rem_after - 1u)
+                    return (last_status_ = STATUS_REJECTED_COMMIT);
+                dfa_state_ = nxt;
             }
             remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
@@ -594,12 +665,7 @@ public:
                 channel_ = CHAN_VIS;
                 dfa_state_ = 0;
                 think_utf8_state_ = UTF8_ST_ROOT;
-            } else if (cfg_.think_allow_tool && cfg_.tool_tokens.enabled && tok == cfg_.tool_tokens.open_id) {
-                tool_return_chan_ = CHAN_THINK;
-                channel_ = CHAN_TOOL;
-                dfa_state_ = 0;
-                think_utf8_state_ = UTF8_ST_ROOT;
-            } else if (!pol_->is_eos_flag[tok]) {
+            } else {
                 const uint8_t tt = pol_->tok_types[tok];
                 if (tt == 1 || tt == 6) {
                     const uint32_t b0 = pol_->tok_offsets[tok];
@@ -611,7 +677,6 @@ public:
             return (last_status_ = STATUS_OK);
         }
         if (cfg_.tool_tokens.enabled && tok == cfg_.tool_tokens.open_id) {
-            tool_return_chan_ = CHAN_VIS;
             channel_ = CHAN_TOOL; dfa_state_ = 0; remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
         }
@@ -623,19 +688,20 @@ public:
             remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
         }
-        if (dfa_state_ < pol_->dfa.num_roots && is_extra_allowed(tok) && !pol_->is_allowed(dfa_state_, tok, rem_after)) {
-            dfa_state_ = 0;
-            if (is_visible_text_token(tok)) vis_emitted_ = true;
+        if (pol_->is_allowed(dfa_state_, tok, rem_after)) {
+            uint16_t nxt = pol_->advance_token(dfa_state_, tok);
+            if (nxt == INVALID_STATE || pol_->closing_distance[nxt] > rem_after)
+                return (last_status_ = STATUS_REJECTED_COMMIT);
+            dfa_state_ = nxt;
             remaining_ = rem_after;
             return (last_status_ = STATUS_OK);
         }
-        uint16_t nxt = pol_->advance_token(dfa_state_, tok);
-        if (nxt == INVALID_STATE || pol_->closing_distance[nxt] > rem_after)
-            return (last_status_ = STATUS_REJECTED_COMMIT);
-        dfa_state_ = nxt;
-        if (is_visible_text_token(tok)) vis_emitted_ = true;
-        remaining_ = rem_after;
-        return (last_status_ = STATUS_OK);
+        if (dfa_state_ < pol_->dfa.num_roots && is_extra_allowed(tok)) {
+            dfa_state_ = 0;
+            remaining_ = rem_after;
+            return (last_status_ = STATUS_OK);
+        }
+        return (last_status_ = STATUS_REJECTED_COMMIT);
     }
 
 private:
@@ -664,9 +730,8 @@ private:
             }
         }
         auto tb = std::make_shared<std::vector<uint64_t>>(pol_->bit_words, 0ULL);
-        if (cfg_.tool_tokens.enabled) {
+        if (cfg_.tool_tokens.enabled && !cfg_.tool_tokens.protect_body) {
             *tb = pol_->normal_byte_bits;
-            for (uint32_t tid : cfg_.extra_allow) (*tb)[tid >> 6] |= 1ULL << (tid & 63u);
             (*tb)[cfg_.tool_tokens.close_id >> 6] |= 1ULL << (cfg_.tool_tokens.close_id & 63u);
             for (uint32_t eid : pol_->eos_ids) (*tb)[eid >> 6] &= ~(1ULL << (eid & 63u));
             (*tb)[cfg_.tool_tokens.open_id >> 6] &= ~(1ULL << (cfg_.tool_tokens.open_id & 63u));
@@ -707,11 +772,6 @@ private:
                     (*th_comp)[t >> 6] |= 1ULL << (t & 63u);
                 } else if (ns < 8u) {
                     root_partials.emplace_back(t, ns);
-                }
-            }
-            for (uint32_t tid : cfg_.extra_allow) {
-                if (!is_ctrl_excluded(tid) && pol_->tok_types[tid] != 1 && pol_->tok_types[tid] != 6) {
-                    (*th_comp)[tid >> 6] |= 1ULL << (tid & 63u);
                 }
             }
             // Shortest token-count path to UTF8_ST_ROOT over states 1..7 (only continuation-leading tokens can transition).
@@ -768,9 +828,7 @@ private:
     std::vector<uint64_t> mask_buf_;
     uint16_t dfa_state_        = 0;
     uint8_t  channel_          = CHAN_VIS;
-    uint8_t  tool_return_chan_ = CHAN_VIS;
     uint8_t  think_utf8_state_ = UTF8_ST_ROOT;
-    bool     vis_emitted_      = false;
     uint32_t remaining_        = 0;
     Status   last_status_      = STATUS_OK;
     SessionStats stats_{};

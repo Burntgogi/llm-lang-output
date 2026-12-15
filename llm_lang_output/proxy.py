@@ -26,6 +26,7 @@ import urllib.request
 from .engine import VisibleStreamGuard, VisibleStreamViolation
 from .manifest import OperatorTableRegistry
 from .serving import RequestPolicyPlan, append_routing_telemetry, evaluate_language_drift, resolve_language_plan
+from .ucd import reference_allowed_bytes
 
 _ALLOWED_GET_PATHS = frozenset(("/v1/models", "/health"))
 _ALLOWED_POST_PATHS = frozenset(("/v1/chat/completions",))
@@ -118,13 +119,14 @@ def inject_backend_policy(
     if tool_open is not None and tool_close is not None:
         fields["tool_open_id"] = int(tool_open)
         fields["tool_close_id"] = int(tool_close)
+        if plan.tool_policy == "ascii_plus_target":
+            fields["tool_protect_body"] = True
     if plan.allow_thinking and think_open is not None and think_close is not None and think_open != think_close:
+        if cfg.think_min_vis_reserve != 0 or cfg.think_allow_tool or cfg.think_allow_eos:
+            raise ValueError("retired think options (min_vis_reserve/allow_tool/allow_eos) are unsupported in v0.1")
         fields["think_open_id"] = int(think_open)
         fields["think_close_id"] = int(think_close)
         fields["start_in_think"] = bool(cfg.start_in_think)
-        fields["think_min_vis_reserve"] = max(0, int(cfg.think_min_vis_reserve))
-        fields["think_allow_tool"] = bool(cfg.think_allow_tool)
-        fields["think_allow_eos"] = bool(cfg.think_allow_eos)
 
     if cfg.backend == "llama_cpp":
         out["lang_policy"] = fields
@@ -164,6 +166,13 @@ def prepare_request(body: dict[str, Any], cfg: ProxyConfig) -> tuple[RequestPoli
     )
     if plan.mode == "sealed" and bool(body.get("stream")):
         raise ValueError("sealed mode does not support streaming responses (buffering required)")
+    if plan.mode == "sealed" and plan.profile and plan.preserve_literals:
+        for lit in plan.preserve_literals:
+            if not reference_allowed_bytes(lit.encode("utf-8"), plan.profile):
+                raise ValueError(
+                    f"sealed preserve literal {lit!r} contains characters forbidden by profile {plan.profile!r} "
+                    "and cannot be generated without exact-span decoder support"
+                )
     if plan.mode != "off" and plan.profile and plan.profile not in cfg.registry.available_profiles:
         if plan.mode in ("strict", "sealed"):
             raise ValueError(f"Requested profile {plan.profile!r} not compiled in registry")

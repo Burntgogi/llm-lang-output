@@ -524,6 +524,7 @@ struct CompiledPolicy {
         if (!triggered) { *out_tok = base_tok; return STATUS_OK; }
         if (out_triggered) *out_triggered = 1;
 
+        if (!std::isfinite(mthr_delta) || mthr_delta < 0.0f) return STATUS_NON_FINITE;
         const float fmax = std::numeric_limits<float>::max();
         float best_v = max_valid;
         uint32_t best_t = static_cast<uint32_t>(base_tok);
@@ -535,7 +536,7 @@ struct CompiledPolicy {
                 tm &= tm - 1ULL;
                 float v = logits[t];
                 if (std::isfinite(v)) {
-                    float adj = (v > fmax - mthr_delta) ? fmax : (v + mthr_delta);
+                    float adj = std::fmin(v + mthr_delta, fmax);
                     if (adj > best_v || (adj == best_v && t < best_t)) { best_v = adj; best_t = t; }
                 }
             }

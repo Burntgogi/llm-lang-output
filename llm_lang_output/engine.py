@@ -72,6 +72,9 @@ def _get_lib() -> C.CDLL:
             "lp_session_clone": ([C.c_void_p], C.c_void_p),
             "lp_session_set_think_tokens": ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_int32], None),
             "lp_session_configure_think": ([C.c_void_p, C.c_uint32, C.c_uint32, C.c_int32, C.c_uint32, C.c_int32, C.c_int32], None),
+            "lp_session_set_tool_policy": ([C.c_void_p, C.c_int32], C.c_int32),
+            "lp_session_set_initial_channel": ([C.c_void_p, C.c_uint8], C.c_int32),
+            "lp_session_observe_prompt_token": ([C.c_void_p, C.c_uint32, C.c_int64], None),
             "lp_session_reset": ([C.c_void_p, C.c_uint32], None),
             "lp_session_free": ([C.c_void_p], None),
             "lp_session_apply_dense_f32": ([C.c_void_p, f32p, C.c_uint32], C.c_int32),
@@ -352,6 +355,7 @@ class NativePolicySession:
         mthr_margin: float = 0.5,
         tool_open_id: int | None = None,
         tool_close_id: int | None = None,
+        tool_protect_body: bool = False,
         extra_allow: tuple[int, ...] | list[int] = (),
         _handle: int | None = None,
     ):
@@ -370,7 +374,13 @@ class NativePolicySession:
                 t_open, t_close, ea_ptr, len(ea_arr),
             )
             if not self._sh:
-                raise ValueError("lp_session_create failed (check MTHR/config bounds)")
+                raise ValueError("lp_session_create failed (check MTHR/config/extra_allow bounds)")
+            if tool_protect_body:
+                rc = int(self._lib.lp_session_set_tool_policy(self._sh, 1))
+                if rc != STATUS_OK:
+                    self._lib.lp_session_free(self._sh)
+                    self._sh = None
+                    raise ValueError("tool_protect_body requires valid tool_open_id and tool_close_id")
 
     def __del__(self) -> None:
         if getattr(self, "_sh", None):
@@ -394,15 +404,35 @@ class NativePolicySession:
         allow_eos: bool = False,
     ) -> None:
         _check_u32_budget(min_vis_reserve, "min_vis_reserve")
+        if min_vis_reserve != 0 or allow_tool or allow_eos:
+            raise ValueError("retired think options (min_vis_reserve/allow_tool/allow_eos) are unsupported in v0.1")
         self._lib.lp_session_configure_think(
             self._sh,
             int(think_open_id),
             int(think_close_id),
             1 if start_in_think else 0,
-            int(min_vis_reserve),
-            1 if allow_tool else 0,
-            1 if allow_eos else 0,
+            0,
+            0,
+            0,
         )
+        _, _, _, ls = self.state()
+        if ls != STATUS_OK:
+            raise ValueError(f"lp_session_configure_think failed with status {ls}")
+
+    def set_tool_policy(self, *, protect_body: bool) -> None:
+        rc = int(self._lib.lp_session_set_tool_policy(self._sh, 1 if protect_body else 0))
+        if rc != STATUS_OK:
+            raise ValueError(f"lp_session_set_tool_policy failed with status {rc}")
+
+    def set_initial_channel(self, channel: int) -> None:
+        rc = int(self._lib.lp_session_set_initial_channel(self._sh, int(channel)))
+        if rc != STATUS_OK:
+            raise ValueError(f"lp_session_set_initial_channel({channel}) failed with status {rc}")
+
+    def observe_prompt_token(self, tok: int, *, turn_start_tok: int = -1) -> None:
+        if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
+            return
+        self._lib.lp_session_observe_prompt_token(self._sh, int(tok), int(turn_start_tok))
 
     def reset(self, max_tokens: int) -> None:
         _check_u32_budget(max_tokens, "max_tokens")

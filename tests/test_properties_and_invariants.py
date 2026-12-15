@@ -117,7 +117,7 @@ def _scalar_oracle_step(
             elif rem_after == 0:
                 allowed[t] = (t == t_close)
             else:
-                allowed[t] = (t == t_close) or (tt in (1, 6)) or (t in extra_allow)
+                allowed[t] = (t == t_close) or (tt in (1, 6))
         else:
             if t_open is not None and t_close is not None and t == t_open:
                 allowed[t] = (dfa_state < eng.num_roots) and (rem_after >= 1)
@@ -178,7 +178,7 @@ def test_differential_parity_native_oracle_vllm_sglang(tmp_path: Path, vocab_len
     for trial in range(15):
         # Random valid token history across root, partial UTF-8, CH_TOOL, extra_allow, budget bounds
         max_toks = int(rng.choice([1, 2, 4, 8]))
-        sess = NativePolicySession(eng, max_tokens=max_toks, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=1, tool_close_id=2, extra_allow=(3,))
+        sess = NativePolicySession(eng, max_tokens=max_toks, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=1, tool_close_id=2, extra_allow=(12,))
         hist: list[int] = []
         steps = int(rng.integers(0, max_toks + 1))
         for _ in range(steps):
@@ -208,7 +208,7 @@ def test_differential_parity_native_oracle_vllm_sglang(tmp_path: Path, vocab_len
             logits[11] = np.float32(3.4028234e38)
             logits[5] = -10.0
 
-        o_st, o_out, o_fb, o_mt = _scalar_oracle_step(eng, vp, st_cur, ch_cur, rem_cur, logits, 2.0, 0.5, 1, 2, (3,))
+        o_st, o_out, o_fb, o_mt = _scalar_oracle_step(eng, vp, st_cur, ch_cur, rem_cur, logits, 2.0, 0.5, 1, 2, (12,))
         n_st, n_out = sess.apply_dense_f32(logits)
         assert n_st == o_st
         if o_st == STATUS_OK:
@@ -236,7 +236,7 @@ def test_differential_parity_native_oracle_vllm_sglang(tmp_path: Path, vocab_len
             "lang_policy_mthr_margin": 0.5,
             "lang_policy_tool_open_id": 1,
             "lang_policy_tool_close_id": 2,
-            "lang_policy_extra_allow": [3],
+            "lang_policy_extra_allow": [12],
         }
         vllm_proc.update_state(_BU(added=[(0, _P(max_toks, extra), [], list(hist))]))
         sg_proc = SGLangLangPolicyProcessor(registry=reg)
@@ -766,9 +766,18 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
     )
     eng = PolicyEngine("ko", vp)
 
-    # 1a. Basic CHAN_THINK MTHR suppression + R_min=1 visible reserve + -inf EMPTY_SUPPORT
+    # 1a. Simplified CHAN_THINK: retired options fail-closed; MTHR suppressed; UTF-8 boundary + budget only
+    for kwargs in (
+        {"min_vis_reserve": 1},
+        {"allow_tool": True},
+        {"allow_eos": True},
+    ):
+        s_bad = NativePolicySession(eng, max_tokens=5, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
+        with pytest.raises(ValueError):
+            s_bad.configure_think(1, 2, start_in_think=True, **kwargs)
+
     sess = NativePolicySession(eng, max_tokens=3, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
-    sess.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    sess.configure_think(1, 2, start_in_think=True)
     assert sess.state()[:3] == (0, CHAN_THINK, 3)
 
     logits = np.full(eng.vocab_size, -5.0, dtype=np.float32)
@@ -780,36 +789,27 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
     assert masked[7] == pytest.approx(12.0) and masked[6] == pytest.approx(4.0)  # MTHR suppressed
     assert np.isneginf(masked[0]) and np.isneginf(masked[1]) and np.isneginf(masked[3])
     assert sess.accept_token(7) == STATUS_OK  # rem=2
+    # rem=2 (rem_after=1): still allows normal tokens (no artificial R_min!) AND </think>(2)
+    assert sess.accept_token(7) == STATUS_OK  # rem=1 (rem_after=0)
 
-    # Next step has rem=2 (rem_after=1 == R_min=1): MUST force </think>(2) early to preserve visible slot!
+    # Final budget slot inside THINK (rem=1 -> rem_after=0): allows complete UTF-8 or </think>(2), blocks incomplete lead byte 9 (0xE5)!
     st_f, masked_f = sess.apply_dense_f32(logits)
     assert st_f == STATUS_OK
-    assert np.isfinite(masked_f[2]) and np.isneginf(masked_f[7]) and np.isneginf(masked_f[6])
+    assert np.isfinite(masked_f[2]) and np.isfinite(masked_f[7]) and np.isneginf(masked_f[9])
 
-    # If </think> logit is -inf -> STATUS_EMPTY_SUPPORT and state stays intact!
-    lg_ninf = np.full(eng.vocab_size, 10.0, dtype=np.float32)
-    lg_ninf[2] = -np.inf
+    # If all allowed logits are -inf -> STATUS_EMPTY_SUPPORT and state stays intact!
+    lg_ninf = np.full(eng.vocab_size, -np.inf, dtype=np.float32)
+    lg_ninf[0] = 10.0  # EOS blocked in THINK
     st_empty, _ = sess.apply_dense_f32(lg_ninf)
     assert st_empty == STATUS_EMPTY_SUPPORT
-    assert sess.state()[:3] == (0, CHAN_THINK, 2)
+    assert sess.state()[:3] == (0, CHAN_THINK, 1)
 
-    assert sess.accept_token(2) == STATUS_OK  # </think> -> CHAN_VIS, rem=1
-    assert sess.state()[:3] == (0, CHAN_VIS, 1)
+    assert sess.accept_token(2) == STATUS_OK  # </think> -> CHAN_VIS, rem=0
+    assert sess.state()[:3] == (0, CHAN_VIS, 0)
 
-    # First VIS token with R_min=1 and vis_emitted=False: EOS(0) AND Han(7) blocked; MTHR boosts '원시'(6)!
-    logits_v = np.full(eng.vocab_size, -5.0, dtype=np.float32)
-    logits_v[0] = 50.0  # EOS blocked before any visible content
-    logits_v[7] = 12.0  # Han blocked
-    logits_v[5] = 4.2   # 'total'
-    logits_v[6] = 3.5   # '원시'
-    st_v, masked_v = sess.apply_dense_f32(logits_v)
-    assert st_v == STATUS_OK
-    assert np.isneginf(masked_v[0]) and np.isneginf(masked_v[7])
-    assert masked_v[6] == pytest.approx(5.5)
-
-    # 1b. UTF-8 byte boundary guard inside CHAN_THINK: mid-sequence blocks </think>, completing allows </think>
+    # 1b. UTF-8 byte boundary guard + completion budget inside CHAN_THINK
     sess_u = NativePolicySession(eng, max_tokens=10, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
-    sess_u.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    sess_u.configure_think(1, 2, start_in_think=True)
     assert sess_u.accept_token(9) == STATUS_OK   # 0xE5
     assert sess_u.accept_token(2) == STATUS_REJECTED_COMMIT  # </think> forbidden mid-UTF-8!
     assert sess_u.accept_token(10) == STATUS_OK  # 0x8E
@@ -817,36 +817,62 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
     assert sess_u.accept_token(11) == STATUS_OK  # 0x9F completes '原'
     assert sess_u.accept_token(2) == STATUS_OK   # </think> now allowed!
     assert sess_u.state()[:3] == (0, CHAN_VIS, 6)
+    # VIS after </think>: Han(7) blocked, MTHR boosts '원시'(6)
+    logits_v = np.full(eng.vocab_size, -5.0, dtype=np.float32)
+    logits_v[7] = 12.0
+    logits_v[5] = 4.2
+    logits_v[6] = 3.5
+    st_v, masked_v = sess_u.apply_dense_f32(logits_v)
+    assert st_v == STATUS_OK and np.isneginf(masked_v[7]) and masked_v[6] == pytest.approx(5.5)
 
-    # 1c. Template allow_tool=True inside CHAN_THINK: <tool_call> -> Han -> </tool_call> returns to CHAN_THINK!
-    sess_t = NativePolicySession(eng, max_tokens=10, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4)
-    sess_t.configure_think(1, 2, start_in_think=True, min_vis_reserve=1, allow_tool=True)
-    assert sess_t.accept_token(3) == STATUS_OK  # <tool_call> -> CHAN_TOOL
-    assert sess_t.state()[1] == CHAN_TOOL
-    assert sess_t.accept_token(7) == STATUS_OK  # Han inside tool
-    assert sess_t.accept_token(4) == STATUS_OK  # </tool_call> -> returns to CHAN_THINK!
-    assert sess_t.state()[1] == CHAN_THINK
-    assert sess_t.accept_token(2) == STATUS_OK  # </think> -> CHAN_VIS
-    assert sess_t.state()[1] == CHAN_VIS
+    # Budget check: rem=2 (rem_after=1) cannot open 3-byte UTF-8 scalar (needs 2 more bytes)
+    sess_b = NativePolicySession(eng, max_tokens=2, mthr_delta=0.0)
+    sess_b.configure_think(1, 2, start_in_think=True)
+    assert not sess_b.valid_bool_mask()[9]  # 0xE5 needs 2 more tokens > rem_after=1
+    assert sess_b.accept_token(9) == STATUS_REJECTED_COMMIT
 
-    # 1d. Template allow_eos=True think-only mode (min_vis_reserve=0) allows EOS at UTF-8 boundary inside CHAN_THINK
-    sess_e = NativePolicySession(eng, max_tokens=5, mthr_delta=2.0, mthr_margin=0.5)
-    sess_e.configure_think(1, 2, start_in_think=True, min_vis_reserve=0, allow_eos=True)
-    assert sess_e.accept_token(7) == STATUS_OK
-    assert sess_e.accept_token(0) == STATUS_OK
+    # 1c. Protected CH_TOOL (tool_protect_body=True): blocks Han(7), allows ASCII(5)/Hangul(6), </tool_call>(4) at ROOT only, MTHR=0
+    sess_tp = NativePolicySession(eng, max_tokens=6, mthr_delta=2.0, mthr_margin=0.5, tool_open_id=3, tool_close_id=4, tool_protect_body=True, extra_allow=(7,))
+    assert sess_tp.accept_token(3) == STATUS_OK  # enter protected CH_TOOL
+    assert sess_tp.state()[1] == CHAN_TOOL
+    lt = np.full(eng.vocab_size, -5.0, dtype=np.float32)
+    lt[7] = 12.0  # '原始' MUST be blocked inside protected CH_TOOL even if in extra_allow!
+    lt[6] = 3.5   # '원시' allowed, NO MTHR boost inside TOOL
+    lt[5] = 4.2   # 'total' allowed
+    lt[4] = 1.0   # '</tool_call>' allowed at root
+    st_tp, m_tp = sess_tp.apply_dense_f32(lt)
+    assert st_tp == STATUS_OK
+    assert np.isneginf(m_tp[7]) and np.isneginf(m_tp[0]) and np.isneginf(m_tp[3])
+    assert m_tp[6] == pytest.approx(3.5) and m_tp[5] == pytest.approx(4.2) and m_tp[4] == pytest.approx(1.0)
+    assert sess_tp.accept_token(7) == STATUS_REJECTED_COMMIT
+    assert sess_tp.accept_token(6) == STATUS_OK
+    assert sess_tp.accept_token(4) == STATUS_OK
+    assert sess_tp.state()[1] == CHAN_VIS
 
-    # 2. Proxy injection + vLLM V1 + SGLang end-to-end THINK wiring
+    # 2. Proxy injection + vLLM V1 + SGLang end-to-end THINK + protected TOOL + forward turn channel wiring
     qv = QualifiedVocab(vp, "synthetic", "hf-bytelevel", {"type": "ByteLevel"}, 3, 4, "0" * 64, think_open_id=1, think_close_id=2)
     compile_profile_bundle(qv, tmp_path, ("ko",))
     reg = OperatorTableRegistry(tmp_path)
     assert reg.manifest.think_open_id == 1 and reg.manifest.think_close_id == 2
 
-    cfg_l = ProxyConfig(backend="llama_cpp", upstream_url="http://127.0.0.1:1", registry=reg, start_in_think=True, think_min_vis_reserve=1)
-    _, fwd_l = prepare_request({"messages": [{"role": "user", "content": "안녕"}]}, cfg_l)
+    cfg_l = ProxyConfig(backend="llama_cpp", upstream_url="http://127.0.0.1:1", registry=reg, start_in_think=True)
+    _, fwd_l = prepare_request(
+        {
+            "messages": [{"role": "user", "content": "안녕"}],
+            "tools": [{"type": "function", "function": {"name": "write"}}],
+            "language_policy": {"mode": "strict", "target": "ko", "tool_policy": "ascii_plus_target"},
+        },
+        cfg_l,
+    )
     assert fwd_l["lang_policy"]["think_open_id"] == 1 and fwd_l["lang_policy"]["think_close_id"] == 2
-    assert fwd_l["lang_policy"]["start_in_think"] is True and fwd_l["lang_policy"]["think_min_vis_reserve"] == 1
+    assert fwd_l["lang_policy"]["start_in_think"] is True
+    assert fwd_l["lang_policy"]["tool_protect_body"] is True
+    # ProxyConfig with retired think_min_vis_reserve=1 MUST fail closed!
+    cfg_bad = ProxyConfig(backend="llama_cpp", upstream_url="http://127.0.0.1:1", registry=reg, start_in_think=True, think_min_vis_reserve=1)
+    with pytest.raises(ValueError, match="retired think options"):
+        prepare_request({"messages": [{"role": "user", "content": "안녕"}]}, cfg_bad)
 
-    # 3a. vLLM V1 engine-side start_in_think detection from prompt_token_ids (even when extra_args says False!)
+    # 3a. vLLM V1 engine-side forward turn channel detection (THINK, stale prior turn isolation, forced <tool_call>, protected TOOL)
     from types import SimpleNamespace
     proc_v = LangPolicyLogitsProcessor(device=torch.device("cpu"), registry=reg)
     out_v: list[int] = []
@@ -856,8 +882,9 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
             "lang_policy_profile": "ko",
             "lang_policy_think_open_id": 1,
             "lang_policy_think_close_id": 2,
-            "lang_policy_start_in_think": False,  # Overridden by prompt_token_ids ending with <think>(1)!
-            "lang_policy_think_min_vis_reserve": 1,
+            "lang_policy_tool_open_id": 3,
+            "lang_policy_tool_close_id": 4,
+            "lang_policy_start_in_think": False,
         },
     )
     bu = SimpleNamespace(removed=[], added=[(0, params_v, [5, 1], out_v)], moved=[])
@@ -871,6 +898,22 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
     res_v2 = proc_v.apply(t_logits.clone())
     assert torch.isneginf(res_v2[0, 7]) and float(res_v2[0, 6]) == pytest.approx(6.0)  # Back in VIS with MTHR!
 
+    # Forced <tool_call> in prompt with TOOL-only (think disabled) + tool_protect_body=True!
+    out_v_ft: list[int] = []
+    params_v_ft = SimpleNamespace(
+        max_tokens=6,
+        extra_args={
+            "lang_policy_profile": "ko",
+            "lang_policy_tool_open_id": 3,
+            "lang_policy_tool_close_id": 4,
+            "lang_policy_tool_protect_body": True,
+        },
+    )
+    proc_v.update_state(SimpleNamespace(removed=[0], added=[(0, params_v_ft, [5, 3], out_v_ft)], moved=[]))
+    res_v_ft = proc_v.apply(t_logits.clone())
+    # Inside protected CHAN_TOOL: Han(7) blocked, Hangul(6) unboosted (4.0), </tool_call>(4) allowed, EOS(0) blocked
+    assert torch.isneginf(res_v_ft[0, 7]) and float(res_v_ft[0, 6]) == pytest.approx(4.0) and torch.isfinite(res_v_ft[0, 4]) and torch.isneginf(res_v_ft[0, 0])
+
     # 3b. SGLang engine-side detection + complete_only fail-closed when THINK is requested
     proc_s = SGLangLangPolicyProcessor(registry=reg)
     req_s = SimpleNamespace(origin_input_ids=[5, 1], output_ids=[])
@@ -880,7 +923,6 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
         "lang_policy_max_tokens": 6,
         "lang_policy_think_open_id": 1,
         "lang_policy_think_close_id": 2,
-        "lang_policy_think_min_vis_reserve": 1,
     }
     res_s = proc_s(t_logits.clone(), [p_s])
     assert float(res_s[0, 7]) == pytest.approx(12.0)  # Detected start_in_think from origin_input_ids!
@@ -892,7 +934,7 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
     with pytest.raises(RuntimeError, match="complete_only_unsupported_with_think"):
         proc_s(t_logits.clone(), [{**p_s, "__req__": None}])
 
-    # 3c. P1-5: vLLM & SGLang MUST clamp policy budget to engine's real max_tokens / max_new_tokens (=2, R_min=1 -> force </think> immediately!)
+    # 3c. P1-5: vLLM & SGLang clamp policy budget to engine's real max_tokens / max_new_tokens (=2 -> blocks 3-byte UTF-8 lead 0xE5(9)!)
     out_v_cap: list[int] = []
     params_v_cap = SimpleNamespace(
         max_tokens=2,
@@ -901,12 +943,11 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
             "lang_policy_max_tokens": 4096,
             "lang_policy_think_open_id": 1,
             "lang_policy_think_close_id": 2,
-            "lang_policy_think_min_vis_reserve": 1,
         },
     )
     proc_v.update_state(SimpleNamespace(removed=[0], added=[(0, params_v_cap, [5, 1], out_v_cap)], moved=[]))
     res_v_cap = proc_v.apply(t_logits.clone())
-    assert torch.isfinite(res_v_cap[0, 2]) and torch.isneginf(res_v_cap[0, 7]) and torch.isneginf(res_v_cap[0, 6])
+    assert torch.isfinite(res_v_cap[0, 2]) and torch.isneginf(res_v_cap[0, 9])
 
     req_s_cap = SimpleNamespace(
         origin_input_ids=[5, 1],
@@ -914,37 +955,26 @@ def test_chan_think_five_invariants_and_all_adapters(tmp_path: Path):
         sampling_params=SimpleNamespace(max_new_tokens=2),
     )
     res_s_cap = proc_s(t_logits.clone(), [{**p_s, "__req__": req_s_cap, "lang_policy_max_tokens": 4096}])
-    assert torch.isfinite(res_s_cap[0, 2]) and torch.isneginf(res_s_cap[0, 7]) and torch.isneginf(res_s_cap[0, 6])
+    assert torch.isfinite(res_s_cap[0, 2]) and torch.isneginf(res_s_cap[0, 9])
 
-    # 3d. P1-6: Non-visible control token in extra_allow MUST NOT satisfy R_min=1 visible answer obligation
-    #     AND MUST BE BLOCKED on the final reserved visible slot (max_tokens=2, R_min=1, after </think> rem_after=0)!
-    toks_ctrl = list(toks) + [b"<|dummy_ctrl|>", b""]  # 12=control(type 4), 13=empty NORMAL(type 1)
+    # 3d. Strict extra_allow validation: rejects control(12), empty NORMAL(13), lone BYTE 0xC4(14), continuation 0x8E(10), EOS(0); accepts complete UTF-8 '原始'(7)
+    toks_ctrl = list(toks) + [b"<|dummy_ctrl|>", b"", b"\xc4"]  # 12=control(4), 13=empty(1), 14=partial BYTE 0xC4(6)
     vp_ctrl = VocabPack.from_raw(
         toks_ctrl,
-        [3, 3, 3, 3, 3, 1, 1, 1, 1, 6, 6, 6, 4, 1],
+        [3, 3, 3, 3, 3, 1, 1, 1, 1, 6, 6, 6, 4, 1, 6],
         [0],
         {0: "<|im_end|>", 1: "<think>", 2: "</think>", 3: "<tool_call>", 4: "</tool_call>", 12: "<|dummy_ctrl|>"},
     )
     eng_ctrl = PolicyEngine("ko", vp_ctrl)
-    sess_c = NativePolicySession(eng_ctrl, max_tokens=6, mthr_delta=0.0, extra_allow=(12,))
-    sess_c.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
-    assert sess_c.accept_token(2) == STATUS_OK   # </think> -> CHAN_VIS
-    assert sess_c.accept_token(12) == STATUS_OK  # non-visible control token in extra_allow (rem_after=3 >= 1)
-    assert sess_c.accept_token(0) == STATUS_REJECTED_COMMIT  # EOS MUST STILL BE BLOCKED (0 visible text emitted)!
-    assert sess_c.accept_token(6) == STATUS_OK   # '원시' satisfies visible obligation
-    assert sess_c.accept_token(0) == STATUS_OK   # EOS now allowed!
-
-    # Final reserved visible slot: max_tokens=2, R_min=1, start_in_think=True -> </think>, then ONLY real visible text (NOT control 12)!
-    sess_c2 = NativePolicySession(eng_ctrl, max_tokens=2, mthr_delta=0.0, extra_allow=(12,))
-    sess_c2.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
-    assert sess_c2.accept_token(2) == STATUS_OK  # </think> -> CHAN_VIS, rem=1 (rem_after=0 < R_min=1)
-    assert not sess_c2.valid_bool_mask()[12]
-    assert sess_c2.accept_token(12) == STATUS_REJECTED_COMMIT
-    assert sess_c2.accept_token(6) == STATUS_OK  # real visible token allowed!
+    for bad_ea in (0, 1, 2, 3, 4, 9, 10, 11, 12, 13, 14):
+        with pytest.raises(ValueError):
+            NativePolicySession(eng_ctrl, max_tokens=6, mthr_delta=0.0, tool_open_id=3, tool_close_id=4, extra_allow=(bad_ea,))
+    sess_ea = NativePolicySession(eng_ctrl, max_tokens=6, mthr_delta=0.0, tool_open_id=3, tool_close_id=4, extra_allow=(7,))
+    assert sess_ea.accept_token(7) == STATUS_OK  # complete UTF-8 '原始' allowed in VIS at ROOT
 
     # 3e. P2-1: Empty NORMAL token (13) mask & accept_token MUST agree (both reject mid-UTF-8 and at root in THINK)
     sess_emp = NativePolicySession(eng_ctrl, max_tokens=6, mthr_delta=0.0)
-    sess_emp.configure_think(1, 2, start_in_think=True, min_vis_reserve=1)
+    sess_emp.configure_think(1, 2, start_in_think=True)
     assert not sess_emp.valid_bool_mask()[13]
     assert sess_emp.accept_token(13) == STATUS_REJECTED_COMMIT
     assert sess_emp.accept_token(9) == STATUS_OK  # 0xE5 mid-UTF-8
@@ -1144,3 +1174,102 @@ def test_llama_patcher_preflight_is_atomic(tmp_path: Path):
     assert not (tmp_path / "common" / "lang_policy_dfa.hpp").exists()
     assert "llama_sampler_lang_policy" not in (tmp_path / "common" / "CMakeLists.txt").read_text(encoding="utf-8")
     assert "LLM_LANG_OUTPUT_PATCH_V1" not in (tmp_path / "common" / "common.h").read_text(encoding="utf-8")
+
+
+def test_profile_v4_ascii_latin_only_and_mthr_saturation():
+    from llm_lang_output.ucd import CP_FORBIDDEN, PROFILES, load_ucd
+    db = load_ucd()
+    latn_id = db.script_codes.index("Latn")
+    for prof in ("ko", "ko-cjk", "ja", "zh-Hans", "zh-Hant", "ru", "uk", "sr-Cyrl"):
+        assert PROFILES[prof].ascii_latin_only is True
+        assert PROFILES[prof].version == "q4lp-profile-v4"
+        cls, _ = build_cp_class_table(prof)
+        non_ascii_latn = int(((db.script_id[0x80:] == latn_id) & (cls[0x80:] != CP_FORBIDDEN)).sum())
+        ascii_latn = int(((db.script_id[:0x80] == latn_id) & (cls[:0x80] != CP_FORBIDDEN)).sum())
+        assert non_ascii_latn == 0 and ascii_latn == 52
+    for bad in ("cụ", "nhóm", "görün", "bí", "clássico", "Đ", "café", "Ａ"):
+        assert not reference_allowed_bytes(bad.encode(), "ko")
+    for good in ("hello", "°", "×", "—", "μ", "Ω", "π", "한글"):
+        assert reference_allowed_bytes(good.encode(), "ko")
+
+    # MTHR float32 saturation counterexample: v=nextafterf(FLT_MAX,0), delta=3*2^103 -> FLT_MAX (never +inf!)
+    vp = _rich_vocab(16)
+    eng = PolicyEngine("ko", vp)
+    fmax = np.float32(np.finfo(np.float32).max)
+    v_edge = np.nextafter(fmax, np.float32(0.0))
+    delta = np.float32(3.0 * (2.0 ** 103))
+    with np.errstate(over="ignore"):
+        assert np.isinf(np.float32(v_edge + delta))
+    sess = NativePolicySession(eng, max_tokens=5, mthr_delta=float(delta), mthr_margin=0.5)
+    logits = np.full(eng.vocab_size, -10.0, dtype=np.float32)
+    logits[6] = v_edge  # Hangul '누적'
+    logits[11] = fmax   # forbidden Han '累计'
+    st, masked = sess.apply_dense_f32(logits)
+    assert st == STATUS_OK and not np.any(np.isposinf(masked)) and masked[6] == fmax
+
+
+def test_serving_translation_directive_cautionary_han_tool_policy_and_sealed_preserve(tmp_path: Path):
+    # 1. English translation directive with Windows path -> strict ko + MTHR
+    p1 = resolve_language_plan(
+        {},
+        [{"role": "user", "content": r"Translate the file C:\work2\idol mode\ee_work\subbatches\sub_018.txt from English to Korean and save to sub_018.ko.txt."}],
+        operator_enabled=True,
+        engine_certified=True,
+        tools_present=True,
+        available_profiles={"ko", "ko-cjk", "en"},
+    )
+    assert p1.mode == "strict" and p1.profile == "ko" and p1.use_mthr is True
+
+    # 2. Bare 'to Korean' without translate verb MUST NOT falsely trigger ko
+    p2 = resolve_language_plan(
+        {},
+        [{"role": "user", "content": "Send this invoice to Korean Air support."}],
+        operator_enabled=True,
+        engine_certified=True,
+        available_profiles={"ko", "en"},
+    )
+    assert p2.profile != "ko"
+
+    # 3. Cautionary Han examples ('东西/然后') in Korean prompt stay strict ko + MTHR (not ko-cjk)
+    p3 = resolve_language_plan(
+        {},
+        [{"role": "user", "content": "한자 누출 주의 (东西/然后 같은 중국어 금지). 자연스러운 한국어로 번역해."}],
+        operator_enabled=True,
+        engine_certified=True,
+        available_profiles={"ko", "ko-cjk", "en"},
+    )
+    assert p3.mode == "strict" and p3.profile == "ko" and p3.use_mthr is True
+
+    # 4. tool_policy="ascii_plus_target" allowed only with explicit target=ko
+    p4 = resolve_language_plan(
+        {"language_policy": {"mode": "strict", "target": "ko", "tool_policy": "ascii_plus_target"}},
+        [{"role": "user", "content": "Translate to Korean"}],
+        operator_enabled=True,
+        engine_certified=True,
+        tools_present=True,
+        available_profiles={"ko", "en"},
+    )
+    assert p4.tool_policy == "ascii_plus_target"
+    with pytest.raises(ValueError, match="tool_policy='ascii_plus_target'"):
+        resolve_language_plan(
+            {"language_policy": {"mode": "strict", "target": "en", "tool_policy": "ascii_plus_target"}},
+            [{"role": "user", "content": "Hello"}],
+            operator_enabled=True,
+            engine_certified=True,
+            available_profiles={"ko", "en"},
+        )
+
+    # 5. Proxy sealed + profile-forbidden preserve literal fails closed with ValueError (HTTP 400)
+    vp = _rich_vocab(16)
+    qv = QualifiedVocab(vp, "synthetic", "hf-bytelevel", {"type": "ByteLevel"}, 1, 2, "0" * 64)
+    compile_profile_bundle(qv, tmp_path, ("ko", "en"))
+    reg = OperatorTableRegistry(tmp_path)
+    cfg = ProxyConfig(backend="llama_cpp", upstream_url="http://127.0.0.1:1", registry=reg)
+    with pytest.raises(ValueError, match="forbidden by profile"):
+        prepare_request(
+            {
+                "messages": [{"role": "user", "content": "한국어로 답해"}],
+                "language_policy": {"mode": "sealed", "target": "ko", "preserve": ["漢"]},
+            },
+            cfg,
+        )

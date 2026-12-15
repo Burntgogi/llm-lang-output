@@ -11,6 +11,7 @@ from .engine import VisibleStreamGuard, VisibleStreamViolation
 from .ucd import DEFAULT_UCD_DIR, LANG_TO_PROFILE, PROFILES
 
 VALID_MODES = frozenset(("auto", "strict", "sealed", "off"))
+VALID_TOOL_POLICIES = frozenset(("passthrough", "ascii_plus_target"))
 _EXCLUDED_RE = re.compile(r"```.*?```|`[^`\n]+`|https?://\S+|www\.\S+|(?:[A-Za-z]:\\|/(?:home|usr|var|etc|tmp|opt)/)[^\s\"'<>]+", re.S | re.I)
 # Known agent/harness XML boilerplate tags (single-line or multi-line)
 _HARNESS_TAG_NAMES = (
@@ -63,6 +64,40 @@ _NEG_AFTER_RE = re.compile(r"^(?:\w{0,4}(?:지\s*말|지\s*마|말고|말아|금
 # Korean attributive/descriptive endings that indicate a MENTION rather than an imperative output directive
 # e.g., "일본어로 작성된 이유", "중국어로 출력되는 버그", "영어로 쓰인 로그"
 _ATTR_AFTER_RE = re.compile(r"^(?:된|되는|되어|되서|돼|됐|쓰인|인|적힌|나온|나오는|였던|이었|였|했던|하는\s*(?:버그|이유|문제|현상|오류|증상|로그|문서))")
+
+# Common English translation directive parser (supports Windows paths with `:` / `.` / `\` in object)
+_TRANSLATE_LANG_MAP: dict[str, str] = {
+    "korean": "ko",
+    "english": "en",
+    "german": "de",
+    "french": "fr",
+    "spanish": "es",
+    "vietnamese": "vi",
+    "russian": "ru",
+    "ukrainian": "uk",
+    "polish": "pl",
+    "serbian cyrillic": "sr-Cyrl",
+    "serbian latin": "sr-Latn",
+    "japanese": "ja",
+    "simplified chinese": "zh-Hans",
+    "traditional chinese": "zh-Hant",
+    "chinese": "zh-Hans",
+}
+_LANG_ALT = "|".join(re.escape(k) for k in sorted(_TRANSLATE_LANG_MAP, key=len, reverse=True))
+_TRANSLATE_FROM_TO_RE = re.compile(
+    rf"\btranslate\b[^\n\r!?;]{{0,512}}?\bfrom\s+(?P<src>{_LANG_ALT})\s+(?:to|into)\s+(?P<dst>{_LANG_ALT})\b",
+    re.I,
+)
+_TRANSLATE_TO_RE = re.compile(
+    rf"\btranslate\b[^\n\r!?;]{{0,200}}?\b(?:only\s+)?(?:into|to)\s+(?P<dst>{_LANG_ALT})\b",
+    re.I,
+)
+_CAUTION_HAN_CTX_RE = re.compile(
+    r"(?:누출|금지|주의|예시|파편|치환|버그|오류|섞지|피해|말라|제거|차단|방지|"
+    r"\b(?:leak|leaks|leaking|avoid|stray|fragment|fragments|bug|bugs|corrupt|corrupted|example|examples|such\s+as|e\.g\.|like)\b)",
+    re.I,
+)
+_HAN_RUN_RE = re.compile(r"[\u3400-\u9FFF\uF900-\uFAFF\U00020000-\U0003347F]+")
 
 # Simplified-only vs Traditional-only high-frequency discriminators
 _ZH_SIMP_CHARS = set("简体验语言书写测试为这国学发时实对会来与从进动经关电现机业点问说长开产高关种给义认")
@@ -201,6 +236,36 @@ def _strip_harness_wrappers(text: str) -> tuple[str, bool]:
     return s3, stripped
 
 
+def _strip_cautionary_han_examples(text: str) -> str:
+    """In Hangul-bearing turns, drop short Han snippets adjacent to bug/warning/example cues
+    (e.g. '한자 누출 주의 东西/然后' or 'stray Chinese like 东西/然后') so they do not misroute to ko-cjk."""
+    if not _SCRIPTS["hang"].search(text) or not _CAUTION_HAN_CTX_RE.search(text):
+        return text
+    out = list(text)
+    changed = False
+    for m in _HAN_RUN_RE.finditer(text):
+        if m.end() - m.start() > 4:
+            continue
+        win_lo = max(0, m.start() - 48)
+        win_hi = min(len(text), m.end() + 48)
+        left = text[win_lo : m.start()]
+        right = text[m.end() : win_hi]
+        if "\n" in left:
+            left = left.rsplit("\n", 1)[-1]
+        if "\n" in right:
+            right = right.split("\n", 1)[0]
+        if _CAUTION_HAN_CTX_RE.search(left) or _CAUTION_HAN_CTX_RE.search(right):
+            line_lo = text.rfind("\n", 0, m.start()) + 1
+            line_hi = text.find("\n", m.end())
+            if line_hi == -1:
+                line_hi = len(text)
+            if len(_SCRIPTS["han"].findall(text[line_lo:line_hi])) <= 6:
+                for pos in range(m.start(), m.end()):
+                    out[pos] = " "
+                changed = True
+    return "".join(out) if changed else text
+
+
 def _match_directive(text: str) -> str | None:
     hits: list[tuple[int, str]] = []
     for lg, pat in _DIRECTIVES:
@@ -209,7 +274,17 @@ def _match_directive(text: str) -> str | None:
             after = text[m.end() : m.end() + 20]
             if _NEG_BEFORE_RE.search(before) or _NEG_AFTER_RE.search(after) or _ATTR_AFTER_RE.search(after):
                 continue
-            hits.append((m.start(), lg))
+            hits.append((m.end(), lg))
+    for rx in (_TRANSLATE_FROM_TO_RE, _TRANSLATE_TO_RE):
+        for m in rx.finditer(text):
+            before = text[max(0, m.start() - 20) : m.start()]
+            after = text[m.end() : m.end() + 20]
+            if _NEG_BEFORE_RE.search(before) or _NEG_AFTER_RE.search(after) or _ATTR_AFTER_RE.search(after):
+                continue
+            dst_key = re.sub(r"\s+", " ", m.group("dst").strip().lower())
+            lg = _TRANSLATE_LANG_MAP.get(dst_key)
+            if lg is not None:
+                hits.append((m.end(), lg))
     if not hits:
         return None
     hits.sort()
@@ -297,6 +372,7 @@ class RequestPolicyPlan:
     use_mthr: bool = True
     scripts_seen: tuple[str, ...] = ()
     wrapper_stripped: bool = False
+    tool_policy: str = "passthrough"
 
 
 def append_routing_telemetry(
@@ -321,6 +397,7 @@ def append_routing_telemetry(
             "reason": plan.reason,
             "header": plan.header_value,
             "use_mthr": plan.use_mthr,
+            "tool_policy": plan.tool_policy,
             "tools": tools_present,
             "n_tools": n_tools,
             "n_msgs": n_messages,
@@ -357,13 +434,16 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
         if bad in req: raise ValueError(f"language_policy: client may not specify {bad}")
 
     lp = req.get("language_policy")
-    if lp is None: mode, body_t, pres, allow_structured = "auto", None, [], False
+    if lp is None: mode, body_t, pres, allow_structured, tool_policy = "auto", None, [], False, "passthrough"
     elif isinstance(lp, dict):
         mode, body_t, raw_p = lp.get("mode", "auto"), lp.get("target"), lp.get("preserve", [])
         allow_structured = lp.get("allow_structured", False)
+        tool_policy = lp.get("tool_policy", "passthrough")
         if not isinstance(mode, str) or mode not in VALID_MODES: raise ValueError("invalid language_policy.mode")
         if body_t is not None and not isinstance(body_t, str): raise ValueError("invalid language_policy.target")
         if not isinstance(allow_structured, bool): raise ValueError("invalid language_policy.allow_structured")
+        if not isinstance(tool_policy, str) or tool_policy not in VALID_TOOL_POLICIES:
+            raise ValueError("invalid language_policy.tool_policy")
         if not isinstance(raw_p, list) or len(raw_p) > 32 or not all(isinstance(x, str) and 0 < len(x) <= 64 for x in raw_p):
             raise ValueError("invalid language_policy.preserve")
         pres = list(raw_p)
@@ -378,6 +458,8 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
     auth = next(iter(explicit), None)
 
     if mode == "off": return RequestPolicyPlan("off", None, None, (), None, True, "client-off", "off")
+    if tool_policy == "ascii_plus_target" and auth != "ko":
+        raise ValueError("language_policy.tool_policy='ascii_plus_target' currently requires explicit target='ko'")
     if not operator_enabled:
         if mode in ("strict", "sealed"): raise ValueError("operator disabled protection")
         return RequestPolicyPlan("off", None, None, (), None, True, "operator-off", "off")
@@ -443,11 +525,11 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
             continue
         unw, was_w = _strip_harness_wrappers(raw_t)
         any_wrapped = any_wrapped or was_w
-        cleaned = _QUOTED_RE.sub(" ", strip_excluded_spans(unw, pres_t))
+        cleaned = _strip_cautionary_han_examples(_QUOTED_RE.sub(" ", strip_excluded_spans(unw, pres_t)))
         if cleaned.strip():
             human_turns.append((cleaned, was_w))
 
-    cur_cleaned = _QUOTED_RE.sub(" ", strip_excluded_spans(cur_unwrapped, pres_t))
+    cur_cleaned = _strip_cautionary_han_examples(_QUOTED_RE.sub(" ", strip_excluded_spans(cur_unwrapped, pres_t)))
     cur_cnt = _script_counts(cur_cleaned)
     cur_has_non_latn = (
         cur_cnt["hang"] >= 2 or cur_cnt["kana"] >= 2 or cur_cnt["cyrl"] >= 2
@@ -566,9 +648,10 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
 
     eff = "sealed" if mode == "sealed" else "strict"
     directive = _PROMPTS.get(target) if (eff == "sealed" or reason in ("authoritative", "explicit-directive")) else None
+    tool_suffix = ";tool=protected" if tool_policy == "ascii_plus_target" else ""
     return RequestPolicyPlan(
-        eff, target, target, pres_t, directive, True, reason, f"{eff};profile={target}{tier_suffix}",
-        use_mthr=use_mthr, scripts_seen=scripts_seen_t, wrapper_stripped=any_wrapped,
+        eff, target, target, pres_t, directive, True, reason, f"{eff};profile={target}{tier_suffix}{tool_suffix}",
+        use_mthr=use_mthr, scripts_seen=scripts_seen_t, wrapper_stripped=any_wrapped, tool_policy=tool_policy,
     )
 
 

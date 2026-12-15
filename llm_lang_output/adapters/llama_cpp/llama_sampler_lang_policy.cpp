@@ -277,6 +277,7 @@ std::shared_ptr<const CompiledPolicy> load_cached_policy(
 struct llama_sampler_lang_policy_ctx {
     std::unique_ptr<PolicySession> session;
     uint32_t vocab_size = 0;
+    int64_t turn_start_tok = -1;
 };
 
 static const char * lp_name(const struct llama_sampler *) {
@@ -314,7 +315,7 @@ static struct llama_sampler_i * get_lp_sampler_i();
 static struct llama_sampler * lp_clone(const struct llama_sampler * smpl) {
     const auto * ctx = static_cast<const llama_sampler_lang_policy_ctx *>(smpl->ctx);
     if (!ctx || !ctx->session) return nullptr;
-    auto * cloned = new llama_sampler_lang_policy_ctx{ctx->session->clone(), ctx->vocab_size};
+    auto * cloned = new llama_sampler_lang_policy_ctx{ctx->session->clone(), ctx->vocab_size, ctx->turn_start_tok};
     return llama_sampler_init(get_lp_sampler_i(), cloned);
 }
 
@@ -350,9 +351,10 @@ struct llama_sampler * llama_sampler_init_lang_policy(
     cfg.max_tokens = params.max_tokens > 0 ? params.max_tokens : 4096u;
     cfg.mthr_delta = params.mthr_delta;
     cfg.mthr_margin = params.mthr_margin;
-    cfg.tool_tokens = ToolTokens::make(params.tool_open_id, params.tool_close_id, pol->vocab_size);
+    cfg.tool_tokens = ToolTokens::make(params.tool_open_id, params.tool_close_id, pol->vocab_size, params.tool_protect_body);
     cfg.think_tokens = ToolTokens::make(params.think_open_id, params.think_close_id, pol->vocab_size);
     cfg.start_in_think = params.start_in_think;
+    cfg.start_in_tool = params.start_in_tool;
     cfg.think_min_vis_reserve = params.think_min_vis_reserve;
     cfg.think_allow_tool = params.think_allow_tool;
     cfg.think_allow_eos = params.think_allow_eos;
@@ -362,6 +364,7 @@ struct llama_sampler * llama_sampler_init_lang_policy(
     auto * ctx = new llama_sampler_lang_policy_ctx{
         std::make_unique<PolicySession>(pol, std::move(cfg)),
         pol->vocab_size,
+        params.turn_start_tok,
     };
     return llama_sampler_init(get_lp_sampler_i(), ctx);
 }
@@ -412,7 +415,7 @@ void llama_sampler_lang_policy_set_remaining(struct llama_sampler * smpl, uint32
 void llama_sampler_lang_policy_observe_prompt(struct llama_sampler * smpl, int32_t token) {
     if (!smpl || !smpl->ctx || token < 0) return;
     auto * ctx = static_cast<llama_sampler_lang_policy_ctx *>(smpl->ctx);
-    ctx->session->observe_prompt_token(static_cast<uint32_t>(token));
+    ctx->session->observe_prompt_token(static_cast<uint32_t>(token), ctx->turn_start_tok);
 }
 
 bool llama_sampler_lang_policy_detect_prompt_think(

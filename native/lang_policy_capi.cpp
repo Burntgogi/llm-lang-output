@@ -196,7 +196,34 @@ LP_API void lp_session_configure_think(void* sess, uint32_t think_open_id, uint3
                 allow_tool != 0,
                 allow_eos != 0
             );
-        } catch (...) {}
+        } catch (...) {
+            s->mark_invalid_format();
+        }
+    }
+}
+
+LP_API int32_t lp_session_set_tool_policy(void* sess, int32_t protect_body) {
+    if (auto* s = S(sess)) {
+        try {
+            s->set_tool_protect_body(protect_body != 0);
+            return STATUS_OK;
+        } catch (...) {
+            return STATUS_INVALID_FORMAT;
+        }
+    }
+    return STATUS_INVALID_STATE;
+}
+
+LP_API int32_t lp_session_set_initial_channel(void* sess, uint8_t channel) {
+    if (auto* s = S(sess)) {
+        return static_cast<int32_t>(s->set_initial_channel(channel));
+    }
+    return STATUS_INVALID_STATE;
+}
+
+LP_API void lp_session_observe_prompt_token(void* sess, uint32_t tok, int64_t turn_start_tok) {
+    if (auto* s = S(sess)) {
+        s->observe_prompt_token(tok, turn_start_tok);
     }
 }
 

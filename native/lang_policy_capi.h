@@ -52,6 +52,9 @@ LP_API void     lp_session_set_think_tokens(void* sess, uint32_t think_open_id, 
 LP_API void     lp_session_configure_think(void* sess, uint32_t think_open_id, uint32_t think_close_id,
                                            int32_t start_in_think, uint32_t min_vis_reserve,
                                            int32_t allow_tool, int32_t allow_eos);
+LP_API int32_t  lp_session_set_tool_policy(void* sess, int32_t protect_body);
+LP_API int32_t  lp_session_set_initial_channel(void* sess, uint8_t channel);
+LP_API void     lp_session_observe_prompt_token(void* sess, uint32_t tok, int64_t turn_start_tok);
 LP_API void     lp_session_reset(void* sess, uint32_t max_tokens);
 LP_API void     lp_session_free(void* sess);
 LP_API int32_t  lp_session_apply_dense_f32(void* sess, float* logits, uint32_t n);

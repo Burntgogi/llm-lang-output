@@ -105,8 +105,12 @@ def test_native_session_ch_tool_mthr_budget_and_clone():
         mthr_margin=0.5,
         tool_open_id=4,
         tool_close_id=5,
-        extra_allow=(2, 3),
+        extra_allow=(15,),  # complete UTF-8 NORMAL token ('故郷')
     )
+    # Strict extra_allow MUST reject control tokens (2), partial UTF-8 (11), continuation byte (13), and EOS (0)!
+    for bad_id in (0, 2, 4, 11, 13):
+        with pytest.raises(ValueError):
+            NativePolicySession(eng, max_tokens=5, tool_open_id=4, tool_close_id=5, extra_allow=(bad_id,))
 
     # 1. MTHR fires when forbidden Han (14) leads max valid (8: 'total') by > 0.5, rescuing Hangul (10: '누적')
     logits = np.full(eng.vocab_size, -10.0, dtype=np.float32)
