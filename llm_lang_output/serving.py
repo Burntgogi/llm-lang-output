@@ -137,9 +137,12 @@ _PROMPTS = {
     "zh-Hant": "請全程使用繁體中文撰寫最終可见回答。",
 }
 
-_MEDIA_PART_TYPES = frozenset(("image", "image_url", "input_image", "audio", "input_audio", "video", "file"))
+_IMAGE_PART_TYPES = frozenset(("image", "image_url", "input_image"))
+_NON_IMAGE_MEDIA_PART_TYPES = frozenset(("audio", "input_audio", "video", "file", "input_file"))
+_MEDIA_PART_TYPES = _IMAGE_PART_TYPES | _NON_IMAGE_MEDIA_PART_TYPES
 _SKIP_PART_TYPES = frozenset(("tool_result", "tool_use", "function_call", "function_call_output"))
 _TEXT_PART_TYPES = frozenset(("text", "input_text", "output_text"))
+_BENIGN_META_PART_TYPES = frozenset(("thinking", "reasoning", "redacted_thinking", "refusal", "summary_text"))
 
 
 _SENT_PUNCT_RE = re.compile(r"[。！？!?.,;:\n]")
@@ -306,10 +309,67 @@ def strip_excluded_spans(text: str, protected_literals: tuple[str, ...] = ()) ->
     return s
 
 
+def _scan_nested_payload(val: object) -> tuple[bool, bool]:
+    """Validate nested tool_result.content / function_call_output.output payloads fail-closed."""
+    if isinstance(val, str):
+        return False, False
+    items = [val] if isinstance(val, dict) else (val if isinstance(val, list) else None)
+    if items is None:
+        return False, True
+    has_img, has_other = False, False
+    for sp in items:
+        if not isinstance(sp, dict):
+            has_other = True
+            continue
+        spt = sp.get("type")
+        if not isinstance(spt, str):
+            has_other = True
+            continue
+        if spt in _IMAGE_PART_TYPES:
+            has_img = True
+        elif spt in _TEXT_PART_TYPES and isinstance(sp.get("text"), str):
+            continue
+        else:
+            has_other = True
+    return has_img, has_other
+
+
+def _scan_part_media(parts: list) -> tuple[bool, bool]:
+    """Return (has_image, has_unsupported_or_non_image) across content parts, including nested tool_result/function_call_output payloads.
+    Fail-closed: non-dict items, non-str type fields, non-image media (audio/video/file/input_file), and unknown part types set has_other=True."""
+    has_img, has_other = False, False
+    for p in parts:
+        if not isinstance(p, dict):
+            has_other = True
+            continue
+        ptype = p.get("type")
+        if not isinstance(ptype, str):
+            has_other = True
+            continue
+        if ptype in _IMAGE_PART_TYPES:
+            has_img = True
+        elif ptype in _NON_IMAGE_MEDIA_PART_TYPES:
+            has_other = True
+        elif ptype in _TEXT_PART_TYPES:
+            if not isinstance(p.get("text"), str):
+                has_other = True
+        elif ptype in _BENIGN_META_PART_TYPES:
+            continue
+        elif ptype in _SKIP_PART_TYPES:
+            for field in ("content", "output"):
+                if field in p:
+                    n_img, n_other = _scan_nested_payload(p.get(field))
+                    has_img = has_img or n_img
+                    has_other = has_other or n_other
+        else:
+            has_other = True
+    return has_img, has_other
+
+
 def _content_text(v: object) -> str | None:
     """Extract human text from OpenAI/Responses/Anthropic content.
-    Skips tool_result/function_call_output parts instead of rejecting them as non-text.
-    Returns None ONLY when true non-text media (images/audio/video) or unknown non-text payloads appear."""
+    Skips tool_result/function_call_output and image parts so text+image mixed messages preserve human text.
+    Returns None ONLY when non-image media (audio/video/file/input_file) or unknown/non-dict/invalid payloads appear."""
     if isinstance(v, str):
         return v
     if v is None:
@@ -320,11 +380,13 @@ def _content_text(v: object) -> str | None:
             if not isinstance(p, dict):
                 return None
             ptype = p.get("type")
+            if not isinstance(ptype, str):
+                return None
             if ptype in _TEXT_PART_TYPES and isinstance(p.get("text"), str):
                 parts.append(p["text"])
-            elif ptype in _SKIP_PART_TYPES:
+            elif ptype in _SKIP_PART_TYPES or ptype in _IMAGE_PART_TYPES:
                 continue
-            elif ptype in _MEDIA_PART_TYPES:
+            elif ptype in _NON_IMAGE_MEDIA_PART_TYPES:
                 return None
             else:
                 return None
@@ -373,6 +435,8 @@ class RequestPolicyPlan:
     scripts_seen: tuple[str, ...] = ()
     wrapper_stripped: bool = False
     tool_policy: str = "passthrough"
+    img_cur: bool = False
+    img_hist: bool = False
 
 
 def append_routing_telemetry(
@@ -403,6 +467,8 @@ def append_routing_telemetry(
             "n_msgs": n_messages,
             "scripts_seen": list(plan.scripts_seen),
             "wrapper_stripped": plan.wrapper_stripped,
+            "img_cur": plan.img_cur,
+            "img_hist": plan.img_hist,
         }
         with p.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
@@ -428,7 +494,8 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
                           header_target: str | None = None, alias_target: str | None = None,
                           user_preferred_lang: str | None = None, require_protected: bool = False,
                           tools_present: bool = False, default_profile: str | None = None,
-                          available_profiles: frozenset[str] | None = None) -> RequestPolicyPlan:
+                          available_profiles: frozenset[str] | None = None,
+                          image_input_certified: bool = False) -> RequestPolicyPlan:
     for k in [k for k in req if isinstance(k, str) and k.startswith("_strata_lang_")]: req.pop(k, None)
     for bad in ("adapter_path", "lora_path", "head_mask_path", "utf8_table_path"):
         if bad in req: raise ValueError(f"language_policy: client may not specify {bad}")
@@ -457,12 +524,36 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
     if len(explicit) > 1: raise ValueError(f"conflicting targets {sorted(explicit)}")
     auth = next(iter(explicit), None)
 
-    if mode == "off": return RequestPolicyPlan("off", None, None, (), None, True, "client-off", "off")
+    # Pre-scan ALL messages for image vs unsupported/non-image media so early returns record accurate img_cur/img_hist.
+    user_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+    last_user_msg = user_msgs[-1] if user_msgs else None
+    cur_text = _content_text(last_user_msg.get("content")) if last_user_msg is not None else ""
+    img_cur, img_hist, any_non_image_media = False, False, False
+    for m in messages:
+        if not isinstance(m, dict):
+            any_non_image_media = True
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            h_img, h_other = _scan_part_media(content)
+            if h_other:
+                any_non_image_media = True
+            if h_img:
+                if m is last_user_msg:
+                    img_cur = True
+                else:
+                    img_hist = True
+        elif content is not None and not isinstance(content, str):
+            any_non_image_media = True
+    any_image = img_cur or img_hist
+
+    if mode == "off":
+        return RequestPolicyPlan("off", None, None, (), None, True, "client-off", "off", img_cur=img_cur, img_hist=img_hist)
     if tool_policy == "ascii_plus_target" and auth != "ko":
         raise ValueError("language_policy.tool_policy='ascii_plus_target' currently requires explicit target='ko'")
     if not operator_enabled:
         if mode in ("strict", "sealed"): raise ValueError("operator disabled protection")
-        return RequestPolicyPlan("off", None, None, (), None, True, "operator-off", "off")
+        return RequestPolicyPlan("off", None, None, (), None, True, "operator-off", "off", img_cur=img_cur, img_hist=img_hist)
     if not engine_certified: raise ValueError("certified protection path unavailable")
 
     # Reject unsupported structured-output / logprobs / non-text media BEFORE body emission
@@ -478,29 +569,34 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
         ):
             if mode in ("strict", "sealed") or require_protected:
                 raise ValueError("structured-output unsupported on protected path")
-            return RequestPolicyPlan("off", None, None, (), None, True, "structured-output", "off/structured-output")
+            return RequestPolicyPlan(
+                "off", None, None, (), None, True, "structured-output", "off/structured-output",
+                img_cur=img_cur, img_hist=img_hist,
+            )
     if req.get("logprobs") or req.get("top_logprobs") is not None:
         if mode in ("strict", "sealed") or require_protected: raise ValueError("logprobs unsupported on protected path")
-        return RequestPolicyPlan("off", None, None, (), None, True, "logprobs", "off/logprobs")
+        return RequestPolicyPlan(
+            "off", None, None, (), None, True, "logprobs", "off/logprobs",
+            img_cur=img_cur, img_hist=img_hist,
+        )
 
-    # Check ALL messages for non-text media (Strata routes through GENI whenever any turn carries an image)
-    user_msgs = [m for m in messages if m.get("role") == "user"]
-    cur_text = _content_text(user_msgs[-1].get("content")) if user_msgs else ""
-    any_media = any(
-        isinstance(p, dict) and p.get("type") in _MEDIA_PART_TYPES
-        for m in messages
-        if isinstance(m.get("content"), list)
-        for p in m["content"]
-    )
-    if cur_text is None or any_media:
+    # Only explicitly certified multimodal backends protect image-bearing turns and follow-ups;
+    # uncertified backends, audio/video/file/unknown parts, and non-dict items remain fail-closed.
+    if cur_text is None or any_non_image_media or (any_image and not image_input_certified):
         if mode in ("strict", "sealed") or require_protected: raise ValueError("non-text input unsupported on protected path")
-        return RequestPolicyPlan("off", None, None, (), None, True, "non-text-input", "off/non-text")
+        return RequestPolicyPlan(
+            "off", None, None, (), None, True, "non-text-input", "off/non-text",
+            img_cur=img_cur, img_hist=img_hist,
+        )
 
     cur_unwrapped, cur_wrapped = _strip_harness_wrappers(cur_text)
     if _MULTI_RE.search(cur_unwrapped) and auth is None:
         if mode in ("strict", "sealed") or require_protected:
             raise ValueError("multilingual request requires registered profile")
-        return RequestPolicyPlan("off", None, None, (), None, True, "multilingual-request", "off/multilingual", wrapper_stripped=cur_wrapped)
+        return RequestPolicyPlan(
+            "off", None, None, (), None, True, "multilingual-request", "off/multilingual",
+            wrapper_stripped=cur_wrapped, img_cur=img_cur, img_hist=img_hist,
+        )
 
     # Heuristic literal preservation ONLY on genuinely implicit auto requests
     # (never on strict/sealed, explicit target/auth, allow_structured, or when client explicitly specifies `preserve`).
@@ -601,10 +697,12 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
                     "strict", "ko-cjk", "ko-cjk", pres_t, None, True, "multilingual-ko-cjk",
                     "strict;profile=ko-cjk;tier=open",
                     use_mthr=False, scripts_seen=scripts_seen_t, wrapper_stripped=any_wrapped,
+                    img_cur=img_cur, img_hist=img_hist,
                 )
             return RequestPolicyPlan(
                 "off", None, None, pres_t, None, True, "multilingual-scripts", "off/multilingual",
                 use_mthr=False, scripts_seen=scripts_seen_t, wrapper_stripped=any_wrapped,
+                img_cur=img_cur, img_hist=img_hist,
             )
 
         if not cur_has_non_latn and prior_directive is not None:
@@ -644,6 +742,7 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
         return RequestPolicyPlan(
             "off", None, None, pres_t, None, True, "ambiguous-language", "off/abstain",
             use_mthr=False, scripts_seen=scripts_seen_t, wrapper_stripped=any_wrapped,
+            img_cur=img_cur, img_hist=img_hist,
         )
 
     eff = "sealed" if mode == "sealed" else "strict"
@@ -652,6 +751,7 @@ def resolve_language_plan(req: dict, messages: list[dict], *, operator_enabled: 
     return RequestPolicyPlan(
         eff, target, target, pres_t, directive, True, reason, f"{eff};profile={target}{tier_suffix}{tool_suffix}",
         use_mthr=use_mthr, scripts_seen=scripts_seen_t, wrapper_stripped=any_wrapped, tool_policy=tool_policy,
+        img_cur=img_cur, img_hist=img_hist,
     )
 
 

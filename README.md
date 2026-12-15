@@ -6,12 +6,12 @@
 
 <p align="center">
   <a href="https://github.com/Burntgogi/llm-lang-output/actions/workflows/ci.yml"><img src="https://github.com/Burntgogi/llm-lang-output/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0%20pre--release-orange" alt="v0.2.0 Pre-release"></a>
+  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1%20pre--release-orange" alt="v0.2.1 Pre-release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.0"><strong>v0.2.0 Pre-release</strong></a> ·
+  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.1"><strong>v0.2.1 Pre-release</strong></a> ·
   <a href="docs/engine-support.md">Engine Support &amp; Verification</a> ·
   <a href="https://github.com/Burntgogi/qwen4-35B-lang-output">Strata Production Repo (Qwen4)</a> ·
   <a href="https://github.com/Burntgogi/qwen38-fn-ko-output">Strata Repo (Qwen 3.8)</a>
@@ -24,7 +24,7 @@
 > - **`vLLM V1` and `SGLang` adapters have ONLY undergone small-model smoke testing (`Qwen/Qwen2.5-0.5B-Instruct` on CPU). They have NOT been verified in production workloads or on CUDA GPUs.**
 > - **Community testing, GPU benchmarks, bug reports, and PRs for `vLLM V1`, `SGLang`, `llama.cpp` CUDA, `Project Maya`, and `NInfer` are very welcome!** See [docs/engine-support.md](docs/engine-support.md).
 
-## Key Highlights (`v0.2.0` Pre-release)
+## Key Highlights (`v0.2.1` Pre-release)
 
 | Area | Measured Result / Guarantee |
 | --- | --- |
@@ -32,7 +32,7 @@
 | **`CHAN_THINK` &amp; Protected `CH_TOOL`** | Simplified `<think>…</think>` pass-through (UTF-8 boundary guard, MTHR suppressed) + unified forward per-turn channel detection (stale prior-turn isolation, forced `<tool_call>`) + opt-in `tool_policy="ascii_plus_target"` for Korean tool-body protection across C++, `llama.cpp`, `vLLM V1`, `SGLang`, and proxy |
 | **`llama.cpp` Live CPU E2E** | `llama.cpp` b9896 (`56e49d9a`, `Qwen2.5-3B-Instruct Q4_K_M`): adversarial baseline **4 Han** → protected `ko` **0**, concurrent `ko`+`ru` **0**, SSE streaming **0**; speculative mode fails closed; atomic V1→V2 patcher upgrade |
 | **Core &amp; Adapter Speed (152K vocab, CPU)** | Native AVX2/L1-bitset `PolicySession::apply_dense_f32` **0.075 ms/step** (42× speedup) · `VisibleStreamGuard` (10 KB) **0.052 ms** (49× / 100×+ verify) · `SGLang` O(1) incremental checkpoint **0.0115 ms/step** at `len=2048+` (202× speedup) |
-| **Security &amp; Integrity** | Byte-exact `Q4LP v4` parity with `qwen4-35B-lang-output v0.4.0`; hardened proxy client auth, body/concurrency limits, and redirect boundary; FIPS 180-4 SHA-256 `manifest.json` verification; fail-closed `sealed` + forbidden `preserve` admission; strict ROOT→ROOT `extra_allow` &amp; float32 MTHR saturation |
+| **Security &amp; Integrity** | Byte-exact `Q4LP v4` parity with `qwen4-35B-lang-output v0.4.1`; `image_input_certified` opt-in multimodal gating (default `False`) + `text+image` text preservation &amp; `img_cur`/`img_hist` telemetry; hardened proxy client auth, body/concurrency limits, and redirect boundary; FIPS 180-4 SHA-256 `manifest.json` verification; fail-closed `sealed` + forbidden `preserve` admission; strict ROOT→ROOT `extra_allow` &amp; float32 MTHR saturation |
 | **Automated Suite** | `pytest` **77 passed** — Hypothesis property tests, 31 proxy security tests, differential parity (Native / Scalar Oracle / `vLLM V1` / `SGLang`), C++17 &amp; C++20 `llama_sampler_i` harness, isolated non-editable wheel install outside checkout |
 
 ## Engine Support &amp; Verification Matrix

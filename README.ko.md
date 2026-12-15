@@ -6,12 +6,12 @@
 
 <p align="center">
   <a href="https://github.com/Burntgogi/llm-lang-output/actions/workflows/ci.yml"><img src="https://github.com/Burntgogi/llm-lang-output/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0%20pre--release-orange" alt="v0.2.0 Pre-release"></a>
+  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1%20pre--release-orange" alt="v0.2.1 Pre-release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.0"><strong>v0.2.0 프리릴리즈</strong></a> ·
+  <a href="https://github.com/Burntgogi/llm-lang-output/releases/tag/v0.2.1"><strong>v0.2.1 프리릴리즈</strong></a> ·
   <a href="docs/engine-support.md">엔진별 검증 상세</a> ·
   <a href="https://github.com/Burntgogi/qwen4-35B-lang-output">Strata 실서버 저장소 (Qwen4)</a> ·
   <a href="https://github.com/Burntgogi/qwen38-fn-ko-output">Strata 저장소 (Qwen 3.8)</a>
@@ -24,7 +24,7 @@
 > - **`vLLM V1` 및 `SGLang` 어댑터는 소형 모델(`Qwen/Qwen2.5-0.5B-Instruct`, CPU) 기준의 작동 점검(smoke test)만 수행했으며, 실사용 환경 및 CUDA GPU 대규모 검증은 아직 완료되지 않았습니다.**
 > - **`vLLM V1`, `SGLang`, `llama.cpp` CUDA, `Project Maya`, `NInfer` 환경에서의 실사용 테스트, GPU 벤치마크, 버그 제보 및 PR 기여를 환영합니다.** 자세한 내용은 [docs/engine-support.md](docs/engine-support.md)를 참고하세요.
 
-## 핵심 요약 (`v0.2.0` 프리릴리즈)
+## 핵심 요약 (`v0.2.1` 프리릴리즈)
 
 | 항목 | 실측 결과 / 보장 |
 | --- | --- |
@@ -32,7 +32,7 @@
 | **`CHAN_THINK` &amp; 보호형 `CH_TOOL`** | `<think>…</think>` 패스스루(UTF-8 경계 보호·MTHR 억제) + 턴 단위 순방향 채널 복원(이전 턴 오염 차단·강제 `<tool_call>`) + 요청별 `tool_policy="ascii_plus_target"` 한국어 도구 본문 보호를 C++·`llama.cpp`·`vLLM V1`·`SGLang`·프록시에 일관 적용 |
 | **`llama.cpp` CPU 실서버 E2E** | `llama.cpp` b9896(`56e49d9a`, `Qwen2.5-3B-Instruct Q4_K_M`): 베이스라인 한자 **4자** 누출 → `ko` 보호 **0자**, 한/러 동시 처리 **0자**, SSE 스트리밍 **0자**; 스펙 디코딩 fail-closed 차단; 원자적 V1→V2 패처 업그레이드 |
 | **코어·어댑터 성능 (152K 어휘, CPU)** | 네이티브 AVX2/L1 비트셋 `PolicySession::apply_dense_f32` **0.075 ms/step** (42배 가속) · `VisibleStreamGuard`(10 KB) **0.052 ms** (49배 / 검증 구간 100배+) · `SGLang` O(1) 증분 체크포인트 **0.0115 ms/step** (`len=2048+`, 202배 가속) |
-| **보안·무결성** | `qwen4-35B-lang-output v0.4.0`과 `Q4LP v4` 바이트 100% 일치; 프록시 클라이언트 인증·본문/동시성 제한·리다이렉트 경계 하드닝; FIPS 180-4 SHA-256 `manifest.json` 검증; `sealed` 금지 `preserve` fail-closed; 엄격한 ROOT→ROOT `extra_allow` 및 float32 MTHR 포화 |
+| **보안·무결성** | `qwen4-35B-lang-output v0.4.1`과 `Q4LP v4` 바이트 100% 일치; `image_input_certified` 선택형 멀티모달 인증(기본 `False`)·`text+image` 텍스트 보존·`img_cur`/`img_hist` 텔레메트리; 프록시 클라이언트 인증·본문/동시성 제한·리다이렉트 경계 하드닝; FIPS 180-4 SHA-256 `manifest.json` 검증; `sealed` 금지 `preserve` fail-closed; 엄격한 ROOT→ROOT `extra_allow` 및 float32 MTHR 포화 |
 | **자동 테스트** | `pytest` **77 통과** — Hypothesis 속성 테스트, 프록시 보안 테스트 31종, 차분 오라클(네이티브 / 스칼라 / `vLLM V1` / `SGLang`), C++17·C++20 `llama_sampler_i` 하네스, 체크아웃 외부 비편집 휠 격리 설치 검증 |
 
 ## 엔진별 지원 및 검증 현황

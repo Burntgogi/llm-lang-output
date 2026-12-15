@@ -24,7 +24,7 @@ from .serving import RequestPolicyPlan, append_routing_telemetry, evaluate_langu
 from .tokenizers import QualifiedVocab, UnsupportedTokenizerError, load_gguf_tokenizer, load_hf_tokenizer, load_strata_pack
 from .ucd import PROFILES, UCD_VERSION, reference_allowed_bytes
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __all__ = [
     "CHAN_THINK", "CHAN_TOOL", "CHAN_VIS", "NO_TOOL_TOKEN", "NativePolicySession", "OperatorTableRegistry",
     "PROFILES", "PolicyEngine", "PolicySession", "QualifiedVocab", "RequestPolicyPlan",

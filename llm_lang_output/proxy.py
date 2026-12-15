@@ -54,6 +54,7 @@ class ProxyConfig:
     max_request_bytes: int = 2 * 1024 * 1024
     request_timeout_s: float = 30.0
     max_concurrent_requests: int = 32
+    image_input_certified: bool = False
 
 
 def _normalize_route(raw_path: str) -> str | None:
@@ -151,8 +152,8 @@ def prepare_request(body: dict[str, Any], cfg: ProxyConfig) -> tuple[RequestPoli
     if cfg.backend == "sglang" and not cfg.sglang_processor_str:
         raise ValueError("sglang backend requires serialized sglang_processor_str")
     messages = body.get("messages") or []
-    if not isinstance(messages, list):
-        raise ValueError("messages must be an array")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise ValueError("messages must be an array of objects")
     tools = body.get("tools") or []
     tools_present = bool(tools)
     plan = resolve_language_plan(
@@ -163,6 +164,7 @@ def prepare_request(body: dict[str, Any], cfg: ProxyConfig) -> tuple[RequestPoli
         tools_present=tools_present,
         default_profile=cfg.default_profile,
         available_profiles=cfg.registry.available_profiles,
+        image_input_certified=cfg.image_input_certified,
     )
     if plan.mode == "sealed" and bool(body.get("stream")):
         raise ValueError("sealed mode does not support streaming responses (buffering required)")

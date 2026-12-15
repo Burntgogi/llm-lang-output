@@ -1273,3 +1273,63 @@ def test_serving_translation_directive_cautionary_han_tool_policy_and_sealed_pre
             },
             cfg,
         )
+
+    # 6. Multimodal image handling: default image_input_certified=False abstains; certified=True preserves text & follow-ups while keeping audio/video/file fail-closed
+    img_msgs = [
+        {"role": "user", "content": "아이돌 매니저 한글패치 점검"},
+        {"role": "assistant", "content": "진행할게."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "input_text", "text": "텍스트는 여전히 작업이 미비함."},
+            ],
+        },
+    ]
+    p_uncert, _ = prepare_request({"messages": img_msgs}, cfg)
+    assert p_uncert.profile is None and p_uncert.header_value == "off/non-text" and p_uncert.img_cur is True and p_uncert.img_hist is False
+
+    cfg_img = ProxyConfig(backend="llama_cpp", upstream_url="http://127.0.0.1:1", registry=reg, image_input_certified=True)
+    p_cert, fwd_cert = prepare_request({"messages": img_msgs}, cfg_img)
+    assert p_cert.mode == "strict" and p_cert.profile == "ko" and p_cert.img_cur is True and p_cert.img_hist is False
+    assert fwd_cert["lang_policy"]["profile"] == "ko"
+
+    followup_msgs = img_msgs + [{"role": "assistant", "content": "확인했어."}, {"role": "user", "content": "다음 작업 진행해줘."}]
+    p_fup, fwd_fup = prepare_request({"messages": followup_msgs}, cfg_img)
+    assert p_fup.mode == "strict" and p_fup.profile == "ko" and p_fup.img_cur is False and p_fup.img_hist is True
+    assert fwd_fup["lang_policy"]["profile"] == "ko"
+
+    for bad_msgs in (
+        [{"role": "user", "content": [{"type": "input_audio", "data": "AAAA"}, {"type": "text", "text": "한국어"}]}],
+        [{"role": "assistant", "content": [{"type": "unknown_widget"}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "tool", "content": [12]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "input_file", "file_id": "f"}]}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": "tool_result", "content": {"type": "input_file"}}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": "function_call_output", "output": [{"type": "input_file"}]}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": "function_call_output", "output": None}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": "tool_result", "content": None}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": []}]}, {"role": "user", "content": "한국어"}],
+        [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": {}}]}]}, {"role": "user", "content": "한국어"}],
+    ):
+        p_bad, _ = prepare_request({"messages": bad_msgs}, cfg_img)
+        assert p_bad.profile is None and p_bad.header_value == "off/non-text"
+        p_off, _ = prepare_request({"messages": bad_msgs, "language_policy": {"mode": "off"}}, cfg_img)
+        assert p_off.mode == "off"
+        with pytest.raises(ValueError, match="non-text"):
+            prepare_request({"messages": bad_msgs, "language_policy": {"mode": "strict", "target": "ko"}}, cfg_img)
+
+    # Non-dict message items: proxy raises clean ValueError (HTTP 400), serving.py never raises AttributeError even in mode=off.
+    for bad_top in ([None], [None, {"role": "user", "content": "한국어"}]):
+        with pytest.raises(ValueError, match="array of objects"):
+            prepare_request({"messages": bad_top, "language_policy": {"mode": "off"}}, cfg_img)
+        with pytest.raises(ValueError, match="array of objects"):
+            prepare_request({"messages": bad_top}, cfg_img)
+        p_direct_off = resolve_language_plan({"language_policy": {"mode": "off"}}, bad_top, operator_enabled=True, engine_certified=True, image_input_certified=True)
+        assert p_direct_off.mode == "off"
+        p_direct_auto = resolve_language_plan({}, bad_top, operator_enabled=True, engine_certified=True, image_input_certified=True)
+        assert p_direct_auto.header_value == "off/non-text"
+        with pytest.raises(ValueError, match="non-text"):
+            resolve_language_plan({"language_policy": {"mode": "strict", "target": "ko"}}, bad_top, operator_enabled=True, engine_certified=True, image_input_certified=True)
+
+    p_early, _ = prepare_request({"messages": followup_msgs, "logprobs": True}, cfg_img)
+    assert p_early.header_value == "off/logprobs" and p_early.img_cur is False and p_early.img_hist is True
